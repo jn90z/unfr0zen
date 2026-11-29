@@ -21,6 +21,17 @@ jobs:
           image=unfr0zen/unfr0zen-build:$tag
           docker pull "$image"
           echo "BUILD_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Build toolchain with 32-bit host C headers
+        run: |
+          cat > /tmp/diagnostics-toolchain.Dockerfile <<'EOF'
+          ARG BASE
+          FROM ${BASE}
+          RUN dpkg --add-architecture i386 && apt-get update && \
+              apt-get install -y --no-install-recommends gcc-multilib libc6-dev-i386 && \
+              rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build --build-arg BASE="$BUILD_IMAGE" -f /tmp/diagnostics-toolchain.Dockerfile -t unfr0zen-diagnostics-build:local /tmp
+          echo "BUILD_IMAGE=unfr0zen-diagnostics-build:local" >> "$GITHUB_ENV"
       - name: Build firmware dependencies
         run: |
           docker run --rm -v "$PWD:/tmp/project" -w /tmp/project -e JOBS=2 -e CARGO_BUILD_JOBS=2 "$BUILD_IMAGE" sh utils/build-firmware.sh
