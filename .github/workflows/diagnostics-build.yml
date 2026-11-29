@@ -1,0 +1,43 @@
+name: Diagnostics Windows build
+on:
+  push:
+    branches: [feature/device-diagnostics]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          lfs: true
+      - name: Pull upstream build toolchain
+        run: |
+          tag=$(sha256sum utils/ci/Dockerfile | cut -c1-12)
+          image=unfr0zen/unfr0zen-build:$tag
+          docker pull "$image"
+          echo "BUILD_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Build firmware dependencies
+        run: |
+          docker run --rm -v "$PWD:/tmp/project" -w /tmp/project -e JOBS=2 -e CARGO_BUILD_JOBS=2 "$BUILD_IMAGE" sh utils/build-firmware.sh
+      - name: Run GUI diagnostics tests
+        run: |
+          docker run --rm -v "$PWD:/tmp/project" -w /tmp/project -e CI=true -e CARGO_BUILD_JOBS=2 "$BUILD_IMAGE" cargo test --locked -p unfr0zen-gui diagnostics::tests
+      - name: Compile Windows executable
+        run: |
+          docker run --rm -v "$PWD:/tmp/project" -w /tmp/project -e CI=true -e CARGO_BUILD_JOBS=2 "$BUILD_IMAGE" cargo build --locked --release -p unfr0zen-gui --target x86_64-pc-windows-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unfr0zen-diagnostics-windows-x64
+          path: target/x86_64-pc-windows-gnu/release/unfr0zen.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: firmware-build-logs
+          path: .work/build-*.log
+          if-no-files-found: ignore
