@@ -10,6 +10,7 @@ mod about;
 mod backdrop;
 mod backups;
 mod bus;
+mod diagnostics;
 mod form;
 mod locale;
 mod logs;
@@ -493,11 +494,12 @@ enum Page {
     Uboot,
     Boot,
     Terminal,
+    Diagnostics,
 }
 
 impl Page {
     const MAIN: [Page; 4] = [Page::SetUp, Page::Backups, Page::Logs, Page::About];
-    const ADVANCED: [Page; 2] = [Page::Boot, Page::Terminal];
+    const ADVANCED: [Page; 3] = [Page::Boot, Page::Terminal, Page::Diagnostics];
 
     fn title(self) -> &'static str {
         match self {
@@ -508,6 +510,7 @@ impl Page {
             Page::Uboot => tr!("page.uboot"),
             Page::Boot => tr!("page.boot"),
             Page::Terminal => tr!("page.terminal"),
+            Page::Diagnostics => "Diagnostics",
         }
     }
 }
@@ -659,6 +662,7 @@ struct App {
     version: &'static str,
     /// The Serial console page's terminal, on the application's shells.
     shell: Terminal,
+    diagnostics: diagnostics::Diagnostics,
     /// The U-Boot page's terminal, on the recovery console.
     uboot: Terminal,
     maps: nandmap::Maps,
@@ -714,6 +718,7 @@ impl Default for App {
             steps_without_unit: cfg!(debug_assertions),
             version: BUILD_VERSION,
             shell: Terminal::new(terminal::SHELLS),
+            diagnostics: diagnostics::Diagnostics::default(),
             uboot: Terminal::new(terminal::RECOVERY),
             maps: nandmap::Maps::default(),
             history: Vec::new(),
@@ -805,7 +810,8 @@ impl App {
     /// would need, and no dialog is still on its way with a choice the task
     /// would miss.
     fn idle(&self) -> bool {
-        !self.running()
+        !self.diagnostics.busy()
+            && !self.running()
             && !self.shell.connected()
             && !self.uboot.connected()
             && self.pending_image.is_none()
@@ -813,6 +819,7 @@ impl App {
     }
 
     fn show(&mut self, page: Page) {
+        if page != Page::Diagnostics { self.diagnostics.pause(); }
         match page {
             Page::Backups => self.library.refresh(),
             Page::Logs => self.refresh_history(),
@@ -1114,6 +1121,7 @@ impl App {
         self.status_bar(ui);
         self.sidebar(ui);
         let frame = egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 28, right: 28, top: 16, bottom: 4 });
+        self.diagnostics.poll();
         egui::CentralPanel::default().frame(frame).show(ui, |ui| match self.page {
             Page::SetUp => self.setup_page(ui),
             Page::Backups => self.backups_page(ui),
@@ -1121,6 +1129,11 @@ impl App {
             Page::Uboot => self.uboot_page(ui),
             Page::Boot => self.command_page(ui, Task::Boot, tr!("boot.description"), tr!("task.boot")),
             Page::Terminal => self.terminal_page(ui),
+            Page::Diagnostics => {
+                let allowed = !self.running() && !self.shell.connected() && !self.uboot.connected() && self.pending_image.is_none();
+                page_header(ui, "Diagnostics", "Live read-only system monitoring over SSH");
+                self.diagnostics.ui(ui, allowed);
+            }
             Page::About => about::page(ui),
         });
 
@@ -1288,6 +1301,7 @@ impl App {
             Page::Uboot => tr!("nav.uboot_hint"),
             Page::Boot => tr!("nav.boot_hint"),
             Page::Terminal => tr!("nav.terminal_hint"),
+            Page::Diagnostics => "Battery, memory and system monitoring",
         };
         if !locked && response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
             self.show(page);
@@ -2300,7 +2314,7 @@ fn nav_icon(painter: &egui::Painter, page: Page, c: egui::Pos2, color: egui::Col
             path(&[(-6.0, 4.0), (5.0, 4.0)]);
         }
         // A prompt.
-        Page::Terminal => {
+        Page::Terminal | Page::Diagnostics => {
             path(&[(-6.0, -4.0), (-2.0, 0.0), (-6.0, 4.0)]);
             path(&[(0.0, 4.0), (6.0, 4.0)]);
         }
