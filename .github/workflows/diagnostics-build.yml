@@ -27,11 +27,14 @@ jobs:
           ARG BASE
           FROM ${BASE}
           RUN dpkg --add-architecture i386 && apt-get update && \
-              apt-get install -y --no-install-recommends gcc-multilib libc6-dev-i386 && \
+              apt-get install -y --no-remove --no-install-recommends lib32gcc-14-dev libc6-dev-i386 gcc-arm-linux-gnueabihf && \
               rm -rf /var/lib/apt/lists/*
           EOF
           docker build --build-arg BASE="$BUILD_IMAGE" -f /tmp/diagnostics-toolchain.Dockerfile -t unfr0zen-diagnostics-build:local /tmp
           echo "BUILD_IMAGE=unfr0zen-diagnostics-build:local" >> "$GITHUB_ENV"
+      - name: Verify host and cross compilers
+        run: |
+          docker run --rm "$BUILD_IMAGE" sh -ec 'command -v arm-linux-gnueabihf-gcc; command -v arm-none-eabi-gcc; command -v x86_64-w64-mingw32-gcc; printf "#include <limits.h>\nint main(void){return 0;}\n" | cc -m32 -x c - -o /tmp/host32; /tmp/host32'
       - name: Build firmware dependencies
         run: |
           docker run --rm -v "$PWD:/tmp/project" -w /tmp/project -e JOBS=2 -e CARGO_BUILD_JOBS=2 "$BUILD_IMAGE" sh utils/build-firmware.sh
@@ -50,5 +53,6 @@ jobs:
         if: always()
         with:
           name: firmware-build-logs
+          include-hidden-files: true
           path: .work/build-*.log
           if-no-files-found: ignore
