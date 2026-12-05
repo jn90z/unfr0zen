@@ -14,8 +14,10 @@
 //! rs-matter runs on a thread of its own, on its own executor; the store's
 //! watcher wakes it to report changes to subscribed controllers.
 
+mod attempt;
 mod attestation;
 mod ble;
+mod boiler;
 mod extras;
 mod netifs;
 mod ota;
@@ -27,6 +29,7 @@ mod thread;
 pub mod timer;
 pub mod wake_patterns;
 mod water_heater;
+mod wifi;
 
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -60,14 +63,14 @@ use rs_matter::dm::clusters::decl::thermostat_user_interface_configuration::Clus
 use rs_matter::dm::clusters::{
     net_comm::{NetCtl, NetCtlStatus, NetworkType, Networks, NetworksAccess},
     thread_diag::ThreadDiag,
+    wifi_diag::WifiDiag,
 };
 use rs_matter::dm::devices::{
     DEV_TYPE_FAN, DEV_TYPE_MODE_SELECT, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE,
     DEV_TYPE_THERMOSTAT,
 };
 use rs_matter::dm::endpoints;
-use rs_matter::dm::networks::eth::EthNetwork;
-use rs_matter::dm::networks::{wireless::NoopWirelessNetCtl, NetChangeNotif};
+use rs_matter::dm::networks::NetChangeNotif;
 use rs_matter::dm::AttrChangeNotifier;
 use rs_matter::dm::HandlerContext;
 use rs_matter::dm::{Async, DataModel, Dataver, DeviceType, Endpoint, Node};
@@ -76,22 +79,20 @@ use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::persist::DirKvBlobStore;
 use rs_matter::respond::DefaultResponder;
-use rs_matter::sc::pase::{
-    CommWindowState, Spake2pVerifierPassword, Spake2pVerifierPasswordRef, MAX_COMM_WINDOW_TIMEOUT_SECS,
-};
+use rs_matter::sc::pase::{CommWindowState, Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
 use rs_matter::transport::exchange::MatterBuffers;
 use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
 use rs_matter::utils::select::Coalesce;
 use rs_matter::{clusters, devices, BasicCommData, Matter, MATTER_PORT};
 use serde_json::Value;
 
-use crate::bridge::{self, Bridge};
-use crate::json::{number, sprint, truthy, Fields};
+use crate::cloud::json::{number, sprint, truthy, Fields};
 use crate::logf;
+use crate::thermostat::bridge::{self, Bridge};
 
 use extras::{
-    Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HoldDuration, HotWaterBoost,
-    Humidity, Labels, Screen, Switch, Switches, TemperatureSource,
+    Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HeatPump, HeatPumpSettings,
+    HoldDuration, HotWaterBoost, Humidity, Labels, LockRange, Screen, Switch, Switches, TemperatureSource,
 };
 use thermostat::{Equipment, Thermostat};
 
@@ -136,7 +137,7 @@ impl Nest {
     /// whether it is automatic.
     pub fn brightness(&self) -> (Option<i64>, bool) {
         let dev = self.bridge.buckets().get("device").cloned().unwrap_or_default();
-        crate::brightness::reported(&dev, self.bridge.brightness.shown())
+        crate::nlclient::brightness::reported(&dev, self.bridge.brightness.shown())
     }
 
     /// The buckets and the computed state, as of now.
@@ -245,7 +246,7 @@ pub fn sleep_blocked() -> bool {
     SLEEP_BLOCKED.load(std::sync::atomic::Ordering::SeqCst)
         || ble::sleep_blocked()
         || ota::busy()
-        || (THREAD_REQUIRED.load(std::sync::atomic::Ordering::SeqCst) && !crate::thread_sleep::ready())
+        || (THREAD_REQUIRED.load(std::sync::atomic::Ordering::SeqCst) && !crate::system::thread_sleep::ready())
 }
 
 /// The first wait before Matter starts again after stopping, doubled on
@@ -263,10 +264,11 @@ pub fn start(settings: Settings, bridge: Arc<Bridge>) {
         while !nest.reported() {
             std::thread::sleep(Duration::from_secs(5));
         }
+        let changes = watch_changes(&nest.bridge);
         let mut wait = RESTART_WAIT;
         loop {
             let started = std::time::Instant::now();
-            let result = run(&settings, nest.clone());
+            let result = run(&settings, nest.clone(), &changes);
             // Not operational again until the next run says so.
             SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
             if started.elapsed() >= RESTART_WAIT_MAX {
@@ -287,6 +289,47 @@ pub fn start(settings: Settings, bridge: Arc<Bridge>) {
     if let Err(e) = spawned {
         logf!("matter: {e}");
     }
+}
+
+/// Register once so endpoint changes reuse the same subscription to thermostat state.
+fn watch_changes(bridge: &Bridge) -> async_channel::Receiver<()> {
+    let (changed, changes) = async_channel::bounded::<()>(1);
+    let readings = changed.clone();
+    bridge.opentherm.on_change("matter", move || {
+        let _ = readings.try_send(());
+    });
+    let paired = changed.clone();
+    bridge.readings.on_change(move || {
+        let _ = paired.try_send(());
+    });
+    let occupancy = changed.clone();
+    let reading = changed.clone();
+    let powered = changed.clone();
+    let brightness = changed.clone();
+    bridge.brightness.on_change(move || {
+        let _ = brightness.try_send(());
+    });
+    if let Some(themes) = bridge.themes() {
+        let themes_changed = changed.clone();
+        themes.on_change(move || {
+            let _ = themes_changed.try_send(());
+        });
+    }
+    bridge.power.on_change(move || {
+        let _ = powered.try_send(());
+    });
+    bridge.store.watch(move |_| {
+        let _ = changed.try_send(());
+    });
+    bridge.occupancy.on_change(move || {
+        let _ = occupancy.try_send(());
+    });
+    if let Some(sensor) = bridge.sensor.get() {
+        sensor.on_change(move || {
+            let _ = reading.try_send(());
+        });
+    }
+    changes
 }
 
 /// When the unit was made, as Matter's YYYYMMDD: its U-Boot environment's
@@ -317,11 +360,11 @@ fn leak(s: String) -> &'static str {
 
 /// Serves the unit until an error, or until its equipment changes the node
 /// (true).
-fn run(settings: &Settings, nest: Arc<Nest>) -> Result<bool, Error> {
+fn run(settings: &Settings, nest: Arc<Nest>, changes: &async_channel::Receiver<()>) -> Result<bool, Error> {
     if settings.thread {
-        run_network(settings, nest, thread::ThreadNetworks::new(), thread::Controller::default())
+        run_network(settings, nest, changes, thread::ThreadNetworks::new(), thread::Controller::default())
     } else {
-        run_network(settings, nest, EthNetwork::new_default(), NoopWirelessNetCtl::new(NetworkType::Ethernet))
+        run_network(settings, nest, changes, wifi::WifiNetworks::new(), wifi::Controller::default())
     }
 }
 
@@ -335,41 +378,72 @@ impl AttrChangeNotifier for Unsubscribed {
     fn notify_all_changed(&self) {}
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct BoilerEndpoints {
+    telemetry: bool,
+    dhw_target: bool,
+    radiant_duration: bool,
+    live_supply: bool,
+}
+
 /// What the node's endpoints are built from, as the unit reports it.
 #[derive(Debug, PartialEq)]
 struct Shape {
+    boiler: BoilerEndpoints,
     has_fan: bool,
     equipment: Equipment,
     hot_water: bool,
     switches: Vec<Switch>,
     themes: bool,
+    paired: bool,
+    heat_pump: HeatPump,
 }
 
 impl Shape {
     /// The endpoints it builds.
     fn endpoints(&self, thread: bool, external: bool) -> Vec<u16> {
-        let all =
-            endpoints_for(self.has_fan, self.equipment, self.hot_water, &self.switches, self.themes, thread, external);
+        let all = endpoints_for(self, thread, external);
         all.iter().map(|e| e.id).collect()
     }
 
-    /// Whether to serve `now` in place of this: a change that removes no
-    /// endpoint. Home Assistant drops the whole device, every entity with
-    /// it, when an endpoint goes, so equipment the unit stops reporting
-    /// keeps its endpoints until nestlocal restarts.
+    /// Keep served endpoints until restart so controllers retain the thermostat's entities.
     fn grows_into(&self, now: &Shape, thread: bool, external: bool) -> bool {
+        if self == now {
+            return false;
+        }
         let served = self.endpoints(thread, external);
-        self != now && served.iter().all(|e| now.endpoints(thread, external).contains(e))
+        let next = now.endpoints(thread, external);
+        served.iter().all(|e| next.contains(e))
+    }
+
+    fn retain_boiler(mut self, known: &[u16]) -> Self {
+        self.boiler.telemetry |= known.contains(&extras::BOILER_TEMPERATURES[0].0);
+        self.boiler.dhw_target |= known.contains(&extras::DHW_TARGET);
+        self.boiler.radiant_duration |= known.contains(&extras::RADIANT_DURATION);
+        self.boiler.live_supply |= known.contains(&extras::LIVE_SUPPLY_LIMIT);
+        if known.contains(&extras::TRUE_RADIANT) && !self.switches.contains(&extras::RADIANT_SWITCH) {
+            self.switches.push(extras::RADIANT_SWITCH);
+        }
+        self
     }
 
     fn of(nest: &Nest) -> Self {
         let view = nest.view();
+        let boiler = nest.bridge.opentherm.snapshot();
         Self {
+            boiler: BoilerEndpoints {
+                dhw_target: boiler.hot_water_limits(&view.dev).is_some(),
+                radiant_duration: boiler.true_radiant(&view.dev) && bridge::radiant_hours(&view.dev).is_some(),
+                telemetry: boiler.compatible(),
+                live_supply: boiler.live_supply.is_some(),
+            },
             has_fan: view.device_flag("has_fan"),
             equipment: Equipment::of(nest),
             hot_water: view.device_flag("has_hot_water_control"),
             switches: extras::switches(nest),
             themes: nest.bridge.themes().is_some(),
+            paired: nest.bridge.has_sensor_endpoint(),
+            heat_pump: HeatPump::of(nest),
         }
     }
 }
@@ -385,11 +459,12 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
     matter: &Matter,
     kv: S,
     storage: &Path,
+    network: &str,
     shape: &Shape,
     endpoints: &[u16],
 ) -> bool {
     let path = storage.join(SHAPE_FILE);
-    let now = format!("{shape:?} {endpoints:?}");
+    let now = format!("{network} {shape:?} {endpoints:?}");
     if std::fs::read_to_string(&path).is_ok_and(|before| before == now) {
         return false;
     }
@@ -439,16 +514,17 @@ fn block_on_transport<F: std::future::Future>(future: F, bluez: bool) -> Result<
     }
 }
 
-fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNotif>(
+fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + NetChangeNotif>(
     settings: &Settings,
     nest: Arc<Nest>,
+    changes: &async_channel::Receiver<()>,
     networks: N,
     controller: C,
 ) -> Result<bool, Error> {
     let attestation = attestation::of(crate::device::current().name);
     let installed = nest.bridge.updates().and_then(|u| u.installed()).unwrap_or("").to_string();
     let info: &'static BasicInfoConfig = Box::leak(Box::new(BasicInfoConfig {
-        vid: crate::package::VENDOR,
+        vid: crate::update::package::VENDOR,
         pid: attestation.product,
         hw_ver: crate::device::current().generation.into(),
         hw_ver_str: leak(crate::device::current().generation.to_string()),
@@ -482,7 +558,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
             nest.bridge.matter_labelled();
         }
     }
-    if let Err(e) = crate::settings_ui::matter_codes(&comm, info.pid, DiscoveryCapabilities::IP) {
+    if let Err(e) = crate::nlclient::settings_ui::matter_codes(&comm, info.pid, DiscoveryCapabilities::IP) {
         logf!("matter UI: {e}");
     }
 
@@ -492,20 +568,25 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
         default_crypto(rand::rng(), rs_matter::dm::clusters::dev_att::DeviceAttestation::dac_priv_key(attestation));
     let rand = crypto.rand()?;
     let ota = ota::Ota::new();
-    let shape = Shape::of(&nest);
+    // A controller can remove every entity when an endpoint disappears. Preserve a
+    // configured boiler's previously served descriptors while fresh telemetry arrives.
+    let previous = if !settings.thread && nest.bridge.opentherm.configured_for_opentherm() {
+        std::fs::read_to_string(settings.storage.join(SHAPE_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<u16>>(s.rsplit_once("} ")?.1).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let current_shape = || Shape::of(&nest).retain_boiler(&previous);
+    let shape = current_shape();
     let external = nest.bridge.sensor.get().is_some();
-    if note_shape(&matter, &kv, &settings.storage, &shape, &shape.endpoints(settings.thread, external)) {
+    let network = if settings.thread { "thread" } else { "wifi" };
+    if note_shape(&matter, &kv, &settings.storage, network, &shape, &shape.endpoints(settings.thread, external)) {
         logf!("matter: the node's endpoints changed; configuration version bumped");
     }
-    let node = node_for_network(
-        shape.has_fan,
-        shape.equipment,
-        shape.hot_water,
-        &shape.switches,
-        shape.themes,
-        settings.thread,
-        external,
-    );
+    let endpoints = endpoints_for(&shape, settings.thread, external);
+    let node = Node { endpoints: &endpoints };
     let im = InteractionModel::new_with_net_ctl(
         &matter,
         &crypto,
@@ -563,36 +644,6 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
         }
     });
 
-    // Changes to the buckets, occupancy, outside power, the stand-in sensor,
-    // the brightness shown and the themes, reported to subscribed controllers.
-    let (changed, changes) = async_channel::bounded::<()>(1);
-    let occupancy = changed.clone();
-    let reading = changed.clone();
-    let powered = changed.clone();
-    let brightness = changed.clone();
-    nest.bridge.brightness.on_change(move || {
-        let _ = brightness.try_send(());
-    });
-    if let Some(themes) = nest.bridge.themes() {
-        let themes_changed = changed.clone();
-        themes.on_change(move || {
-            let _ = themes_changed.try_send(());
-        });
-    }
-    nest.bridge.power.on_change(move || {
-        let _ = powered.try_send(());
-    });
-    nest.bridge.store.watch(move |_| {
-        let _ = changed.try_send(());
-    });
-    nest.bridge.occupancy.on_change(move || {
-        let _ = occupancy.try_send(());
-    });
-    if let Some(sensor) = nest.bridge.sensor.get() {
-        sensor.on_change(move || {
-            let _ = reading.try_send(());
-        });
-    }
     // The node is built once a start: equipment the unit reports later (a
     // Heat Link's hot water, a fan) stops it, to be served again at once.
     let reshaped = std::cell::Cell::new(false);
@@ -620,7 +671,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
             match embassy_futures::select::select(changes.recv(), stepped).await {
                 embassy_futures::select::Either::First(Err(_)) => break,
                 embassy_futures::select::Either::First(Ok(())) => {
-                    if shape.grows_into(&Shape::of(&nest), settings.thread, external) {
+                    if shape.grows_into(&current_shape(), settings.thread, external) {
                         reshaped.set(true);
                         break;
                     }
@@ -633,16 +684,18 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
     });
     let mut updates = pin!(ota::run(&matter, &crypto, &ota, &im, nest.bridge.updates().cloned(), &settings.storage));
 
-    // Initial enrollment is commissionable by default; paired units open on request.
     matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
     let mut replacement = pairing::Replacement::load(&settings.storage)?;
     let mut commissionable = pin!(async {
         let mut thread_cleared = false;
         let mut ble_ready = false;
-        // An unpaired unit opens for commissioning by itself once a start, for
-        // the window's 15 minutes: an open window keeps it awake. After that
-        // the settings menu opens it, as for a paired unit.
-        let mut first = true;
+        // Only the settings menu opens a window, for attempt::TIMEOUT, paired
+        // or not; an open window keeps the unit awake. The attempt's outcome
+        // stays on the menu's status line until the next one.
+        let mut attempt: Option<attempt::Attempt> = None;
+        let mut outcome: Option<attempt::Outcome> = None;
+        // The settings menu asks before forgetting a controller only when there is one.
+        let mut published_paired = None;
         loop {
             if ble_ready != ble::ready() {
                 ble_ready = ble::ready();
@@ -651,7 +704,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
                 } else {
                     DiscoveryCapabilities::IP
                 };
-                if let Err(e) = crate::settings_ui::matter_codes(&comm, info.pid, capabilities) {
+                if let Err(e) = crate::nlclient::settings_ui::matter_codes(&comm, info.pid, capabilities) {
                     logf!("matter UI: {e}");
                 }
             }
@@ -687,19 +740,20 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
                     }
                 }
             }
-            let reset = crate::settings_ui::take_request("matter-reset");
+            let reset = crate::nlclient::settings_ui::take_request("matter-reset");
             if reset {
                 SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
-                crate::settings_ui::status("matter", "Removing controllers...");
+                crate::nlclient::settings_ui::status("matter", "Removing controllers...");
                 for index in replacement.forget(&matter, &kv, &im).await.inspect_err(|_| {
-                    crate::settings_ui::status("matter", "Unavailable. Could not forget controllers.");
+                    crate::nlclient::settings_ui::status("matter", "Unavailable. Could not forget controllers.");
                 })? {
                     im.notify_fabric_removed(index);
                 }
                 im.notify_all_changed();
                 let _ = refresh_mdns.try_send(());
             }
-            let requested = crate::settings_ui::take_request("matter");
+            let requested = crate::nlclient::settings_ui::take_request("matter");
+            let cancel = crate::nlclient::settings_ui::take_request("matter-cancel");
             if requested && !reset {
                 SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
                 replacement.begin(&matter, &kv)?;
@@ -707,24 +761,57 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
             if requested {
                 matter.close_comm_window(&im)?;
             }
-            if (reset || requested || (std::mem::take(&mut first) && !matter.has_fabrics()))
-                && matches!(matter.comm_window_state(), CommWindowState::Closed)
-            {
-                matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, &crypto, &im)?;
+            if (reset || requested) && matches!(matter.comm_window_state(), CommWindowState::Closed) {
+                matter.open_basic_comm_window(attempt::TIMEOUT.as_secs() as u16, &crypto, &im)?;
+                attempt =
+                    Some(attempt::Attempt::new(std::time::Instant::now(), &pairing::committed_fabrics(&matter, &kv)?));
+                outcome = None;
                 logf!(
                     "matter: open for commissioning (passcode {}, discriminator {})",
                     settings.passcode,
                     settings.discriminator
                 );
             }
+            if let Some(current) = attempt.as_mut() {
+                let committed = pairing::committed_fabrics(&matter, &kv)?;
+                let fabrics: Vec<u8> = matter.with_state(|s| s.fabrics.iter().map(|f| f.fab_idx().get()).collect());
+                let pase = matter.with_state(|state| {
+                    state.sessions.iter().any(|session| {
+                        matches!(session.get_session_mode(), rs_matter::transport::session::SessionMode::Pase { .. })
+                    })
+                });
+                let seen = attempt::Seen {
+                    open: !matches!(matter.comm_window_state(), CommWindowState::Closed),
+                    pase,
+                    bluetooth: ble::sleep_blocked(),
+                    busy: matter.is_icd_busy(),
+                    fabrics: &fabrics,
+                    committed: &committed,
+                };
+                if let Some(end) = current.step(std::time::Instant::now(), &seen, cancel) {
+                    matter.close_comm_window(&im)?;
+                    logf!("matter: pairing ended: {}", end.status());
+                    attempt = None;
+                    outcome = Some(end);
+                }
+            }
+            ble::want(attempt.is_some());
             SLEEP_BLOCKED.store(
-                !matches!(matter.comm_window_state(), CommWindowState::Closed),
+                attempt.is_some() || !matches!(matter.comm_window_state(), CommWindowState::Closed),
                 std::sync::atomic::Ordering::SeqCst,
             );
             let paired = pairing::has_committed_fabrics(&matter, &kv)?;
-            crate::settings_ui::status(
+            if published_paired != Some(paired) {
+                match crate::nlclient::settings_ui::publish("matter.paired", if paired { b"1" } else { b"0" }) {
+                    Ok(()) => published_paired = Some(paired),
+                    Err(e) => logf!("matter UI: {e}"),
+                }
+            }
+            crate::nlclient::settings_ui::status(
                 "matter",
-                if matches!(matter.comm_window_state(), CommWindowState::Closed) {
+                if let (None, Some(outcome)) = (&attempt, outcome) {
+                    outcome.status()
+                } else if matches!(matter.comm_window_state(), CommWindowState::Closed) {
                     if paired {
                         "Paired. Enable pairing to replace the controller."
                     } else {
@@ -760,11 +847,11 @@ const DEV_TYPE_ON_OFF_PLUG_IN_UNIT: DeviceType = DeviceType { dtype: 0x010A, dre
 /// The OTA Software Update Provider cluster, which the requestor is a client of.
 const OTA_PROVIDER: u32 = 0x0029;
 
-/// The root endpoint, for a node already on its network; an OTA requestor.
+/// The root endpoint, on the WiFi nlclient joined (wifi.rs); an OTA requestor.
 const ROOT: Endpoint<'static> = Endpoint::new_with_clients(
     endpoints::ROOT_ENDPOINT_ID,
     devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR),
-    clusters!(eth; OtaRequestorHandler::CLUSTER),
+    clusters!(wifi; OtaRequestorHandler::CLUSTER),
     &[OTA_PROVIDER],
 );
 const THREAD_ROOT: Endpoint<'static> = Endpoint::new_with_clients(
@@ -802,37 +889,9 @@ const HEATING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::He
 const COOLING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Cool);
 const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::Both);
 
-/// The node: the thermostat, with the features of what the unit's equipment
-/// does, and the endpoints beside it that it calls for (a fan, hot water,
-/// its switches).
-#[cfg(test)]
-fn node(has_fan: bool, switches: &[Switch]) -> Node<'static> {
-    node_for_network(has_fan, Equipment::Both, false, switches, false, false, false)
-}
-
-fn node_for_network(
-    has_fan: bool,
-    equipment: Equipment,
-    hot_water: bool,
-    switches: &[Switch],
-    themes: bool,
-    thread: bool,
-    external: bool,
-) -> Node<'static> {
-    let endpoints = endpoints_for(has_fan, equipment, hot_water, switches, themes, thread, external);
-    Node { endpoints: Box::leak(endpoints.into_boxed_slice()) }
-}
-
 /// The node's endpoints, ascending.
-fn endpoints_for(
-    has_fan: bool,
-    equipment: Equipment,
-    hot_water: bool,
-    switches: &[Switch],
-    themes: bool,
-    thread: bool,
-    external: bool,
-) -> Vec<Endpoint<'static>> {
+fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
+    let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, boiler } = shape;
     use extras::{BACKPLATE, BATTERY, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let mut endpoints = vec![
         if thread { THREAD_ROOT } else { ROOT },
@@ -852,7 +911,7 @@ fn endpoints_for(
             clusters!(desc::DescHandler::CLUSTER, Battery::CLUSTER, Labels::CLUSTER),
         ),
     ];
-    if has_fan {
+    if *has_fan {
         endpoints.push(Endpoint::new(
             FAN,
             devices!(DEV_TYPE_FAN),
@@ -862,6 +921,13 @@ fn endpoints_for(
             FAN_TIMER,
             devices!(DEV_TYPE_MODE_SELECT),
             clusters!(desc::DescHandler::CLUSTER, FanTimer::CLUSTER, Labels::CLUSTER),
+        ));
+    }
+    if *paired {
+        endpoints.push(Endpoint::new(
+            extras::PAIRED_SENSOR,
+            devices!(DEV_TYPE_MODE_SELECT),
+            clusters!(desc::DescHandler::CLUSTER, TemperatureSource::CLUSTER, Labels::CLUSTER),
         ));
     }
     if external {
@@ -876,7 +942,7 @@ fn endpoints_for(
             clusters!(desc::DescHandler::CLUSTER, TemperatureSource::CLUSTER, Labels::CLUSTER),
         ));
     }
-    if hot_water {
+    if *hot_water {
         endpoints.push(Endpoint::new(
             water_heater::WATER_HEATER,
             devices!(water_heater::DEV_TYPE_WATER_HEATER),
@@ -897,14 +963,14 @@ fn endpoints_for(
             clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Switches::CLUSTER, Labels::CLUSTER),
         ));
     }
-    if hot_water {
+    if *hot_water {
         endpoints.push(Endpoint::new(
             extras::HOT_WATER_BOOST,
             devices!(DEV_TYPE_MODE_SELECT),
             clusters!(desc::DescHandler::CLUSTER, HotWaterBoost::CLUSTER, Labels::CLUSTER),
         ));
     }
-    if has_fan {
+    if *has_fan {
         for id in FAN_SCHEDULE..FAN_SCHEDULE + 3 {
             endpoints.push(Endpoint::new(
                 id,
@@ -925,6 +991,48 @@ fn endpoints_for(
             devices!(DEV_TYPE_MODE_SELECT),
             clusters!(desc::DescHandler::CLUSTER, Screen::CLUSTER, Labels::CLUSTER),
         ));
+    }
+    for id in heat_pump.endpoints() {
+        endpoints.push(Endpoint::new(
+            id,
+            devices!(DEV_TYPE_MODE_SELECT),
+            clusters!(desc::DescHandler::CLUSTER, HeatPumpSettings::CLUSTER, Labels::CLUSTER),
+        ));
+    }
+    for id in [extras::LOCK_LOW, extras::LOCK_HIGH] {
+        endpoints.push(Endpoint::new(
+            id,
+            devices!(DEV_TYPE_MODE_SELECT),
+            clusters!(desc::DescHandler::CLUSTER, LockRange::CLUSTER, Labels::CLUSTER),
+        ));
+    }
+    let selects = [
+        (extras::RADIANT_DURATION, boiler.radiant_duration),
+        (extras::DHW_TARGET, boiler.dhw_target),
+        (extras::LIVE_SUPPLY_LIMIT, boiler.live_supply),
+    ];
+    for (id, _) in selects.into_iter().filter(|&(_, offered)| offered) {
+        endpoints.push(Endpoint::new(
+            id,
+            devices!(DEV_TYPE_MODE_SELECT),
+            clusters!(desc::DescHandler::CLUSTER, FanSchedule::CLUSTER, Labels::CLUSTER),
+        ));
+    }
+    if boiler.telemetry {
+        for &(id, _, _) in extras::BOILER_TEMPERATURES {
+            let clusters: &'static [rs_matter::dm::Cluster<'static>] = if id == boiler::ENDPOINT {
+                clusters!(
+                    desc::DescHandler::CLUSTER,
+                    identify::CLUSTER,
+                    Backplate::CLUSTER,
+                    Labels::CLUSTER,
+                    boiler::CLUSTER
+                )
+            } else {
+                clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Backplate::CLUSTER, Labels::CLUSTER)
+            };
+            endpoints.push(Endpoint::new(id, devices!(DEV_TYPE_TEMPERATURE_SENSOR), clusters));
+        }
     }
     endpoints.sort_by_key(|e| e.id);
     endpoints
@@ -948,8 +1056,8 @@ impl IdentifyHooks for WakeScreen {
 
 /// The cluster handlers, by cluster; each serves every endpoint it is on.
 #[allow(clippy::too_many_arguments)]
-fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
-    node: Node<'static>,
+fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
+    node: Node<'a>,
     mut rand: impl rand::Rng + Copy + 'a,
     nest: Arc<Nest>,
     equipment: Equipment,
@@ -966,6 +1074,7 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
         (FAN_TIMER, "Fan timer duration"),
         (EXTERNAL_TEMPERATURE, "External temperature"),
         (TEMPERATURE_SOURCE, "Temperature source"),
+        (extras::PAIRED_SENSOR, "Temperature sensor"),
         (FAN_SCHEDULE, "Fan schedule run time"),
         (FAN_SCHEDULE + 1, "Fan schedule start"),
         (FAN_SCHEDULE + 2, "Fan schedule end"),
@@ -975,7 +1084,16 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
         (extras::SCREEN_TIMEOUT, "Screen timeout"),
         (extras::SCREEN_BRIGHTNESS, "Screen brightness"),
         (extras::THEME, "Home screen theme"),
+        (extras::HEAT_PUMP_BALANCE, "Heat Pump Balance"),
+        (extras::AUX_LOCKOUT, "Aux heat lockout"),
+        (extras::COMPRESSOR_LOCKOUT, "Compressor lockout"),
+        (extras::LOCK_LOW, "Temperature lock low"),
+        (extras::LIVE_SUPPLY_LIMIT, "Maximum supply temperature"),
+        (extras::DHW_TARGET, "DHW Target Temperature"),
+        (extras::RADIANT_DURATION, "True Radiant Max Duration"),
+        (extras::LOCK_HIGH, "Temperature lock high"),
     ];
+    names.extend(extras::BOILER_TEMPERATURES.iter().map(|&(id, _, name)| (id, name)));
     names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
     (
         node,
@@ -985,6 +1103,10 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
             .chain(
                 if thread { |e, _| e == 0 } else { |_, _| false },
                 endpoints::ThreadSysHandlerBuilder::new(controller, controller).netif_diag(&netifs::Netifs).build(rand),
+            )
+            .chain(
+                if thread { |_, _| false } else { |e, _| e == 0 },
+                endpoints::WifiSysHandlerBuilder::new(controller, controller).netif_diag(&netifs::Netifs).build(rand),
             )
             .chain(
                 |e, c| e == ota::ENDPOINT && c == OtaRequestorHandler::CLUSTER.id,
@@ -1039,11 +1161,18 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
                 Async(ui_config::HandlerAdaptor(Display { dataver: Dataver::new_rand(&mut rand), nest: nest.clone() })),
             )
             .chain(
-                |e, c| e == BACKPLATE && c == Backplate::CLUSTER.id,
+                |e, c| {
+                    (e == BACKPLATE || extras::BOILER_TEMPERATURES.iter().any(|x| x.0 == e))
+                        && c == Backplate::CLUSTER.id
+                },
                 Async(temperature_measurement::HandlerAdaptor(Backplate {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
+            )
+            .chain(
+                |e, c| e == boiler::ENDPOINT && c == boiler::CLUSTER.id,
+                Async(boiler::Boiler { dataver: Dataver::new_rand(&mut rand), watch: nest.bridge.opentherm.clone() }),
             )
             .chain(
                 |e, c| e == BATTERY && c == Battery::CLUSTER.id,
@@ -1085,14 +1214,18 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
                 })),
             )
             .chain(
-                |e, c| e == TEMPERATURE_SOURCE && c == TemperatureSource::CLUSTER.id,
+                |e, c| matches!(e, TEMPERATURE_SOURCE | extras::PAIRED_SENSOR) && c == TemperatureSource::CLUSTER.id,
                 Async(mode_select::HandlerAdaptor(TemperatureSource {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
             )
             .chain(
-                |e, c| (FAN_SCHEDULE..FAN_SCHEDULE + 3).contains(&e) && c == FanSchedule::CLUSTER.id,
+                |e, c| {
+                    ((FAN_SCHEDULE..FAN_SCHEDULE + 3).contains(&e)
+                        || matches!(e, extras::RADIANT_DURATION | extras::DHW_TARGET | extras::LIVE_SUPPLY_LIMIT))
+                        && c == FanSchedule::CLUSTER.id
+                },
                 Async(mode_select::HandlerAdaptor(FanSchedule {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
@@ -1104,6 +1237,23 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
                         && c == Screen::CLUSTER.id
                 },
                 Async(mode_select::HandlerAdaptor(Screen {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| {
+                    matches!(e, extras::HEAT_PUMP_BALANCE | extras::AUX_LOCKOUT | extras::COMPRESSOR_LOCKOUT)
+                        && c == HeatPumpSettings::CLUSTER.id
+                },
+                Async(mode_select::HandlerAdaptor(HeatPumpSettings {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| matches!(e, extras::LOCK_LOW | extras::LOCK_HIGH) && c == LockRange::CLUSTER.id,
+                Async(mode_select::HandlerAdaptor(LockRange {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
@@ -1320,7 +1470,7 @@ impl log::Log for Log {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::json::Fields;
+    use crate::cloud::json::Fields;
     use rs_matter::dm::{
         AttrDetails, AttrId, ClusterId, CmdDetails, EmptyHandler, EndptId, EventId, EventNumber, InvokeContext,
         MatchContext, Metadata, OperationContext, OwnAttrChangeNotifier, OwnEventEmitter, ReadContext, WriteContext,
@@ -1346,7 +1496,7 @@ mod tests {
 
     /// The unit with these buckets, as the cluster handlers see it.
     pub(super) fn nest(dev: Fields, sh: Fields) -> Arc<Nest> {
-        let bridge = crate::bridge::tests::test_bridge();
+        let bridge = crate::thermostat::bridge::tests::test_bridge();
         bridge.store.merge(&format!("device.{}", bridge.serial), &dev, 0, 0, true);
         bridge.store.merge(&format!("shared.{}", bridge.serial), &sh, 0, 0, true);
         Arc::new(Nest { bridge })
@@ -1537,7 +1687,8 @@ mod tests {
         let counter = diagnostics.attributes.iter().find(|attr| attr.id == 22).unwrap();
         assert!((diagnostics.with_attrs)(counter, diagnostics.revision, diagnostics.feature_map));
         assert!(!THREAD_ROOT.clusters.iter().any(|cluster| cluster.id == 0x37));
-        assert_eq!(ROOT.clusters.iter().find(|cluster| cluster.id == 0x31).unwrap().feature_map & 7, 4);
+        assert_eq!(ROOT.clusters.iter().find(|cluster| cluster.id == 0x31).unwrap().feature_map & 7, 1);
+        assert!(ROOT.clusters.iter().any(|cluster| cluster.id == 0x36), "WiFi diagnostics");
     }
 
     #[test]
@@ -1556,11 +1707,13 @@ mod tests {
     fn endpoints_follow_the_equipment() {
         let ids = |has_fan: bool, dev: Fields, sh: Fields| {
             let unit = nest(dev, sh);
-            node(has_fan, &extras::switches(&unit)).endpoints.iter().map(|e| e.id).collect::<Vec<_>>()
+            let mut shape = Shape::of(&unit);
+            shape.has_fan = has_fan;
+            shape.endpoints(false, false)
         };
         assert_eq!(
             ids(false, crate::fields! {}, crate::fields! {"can_heat" => true}),
-            [0, 1, 2, 3, 10, 11, 12, 13, 14, 43, 44, 45, 46, 47, 48, 49]
+            [0, 1, 2, 3, 10, 11, 12, 13, 14, 43, 44, 45, 46, 47, 48, 49, 56, 57]
         );
         assert_eq!(
             ids(
@@ -1568,8 +1721,41 @@ mod tests {
                 crate::fields! {"has_humidifier" => true},
                 crate::fields! {"can_heat" => true, "can_cool" => true}
             ),
-            [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+            [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57]
         );
+    }
+
+    #[test]
+    fn boiler_temperatures_add_distinct_endpoints() {
+        let mut shape = Shape::of(&nest(crate::fields! {}, crate::fields! {}));
+        let before = shape.endpoints(false, false);
+        shape.boiler.telemetry = true;
+        let after = shape.endpoints(false, false);
+        assert!(after.windows(2).all(|pair| pair[0] < pair[1]));
+        for &(id, key, _) in extras::BOILER_TEMPERATURES {
+            assert!(!before.contains(&id) && after.contains(&id));
+            assert!(crate::thermostat::opentherm::METRICS
+                .iter()
+                .any(|metric| metric.key == key && metric.unit == "°C"));
+        }
+    }
+
+    #[test]
+    fn known_boiler_endpoints_survive_startup_without_enabling_writes() {
+        let unit = nest(crate::fields! {"radiant_control_enabled"=>true}, crate::fields! {"can_heat"=>true});
+        let previous = [64, 75, 76, 77];
+        let shape = Shape::of(&unit).retain_boiler(&previous);
+        let endpoints = shape.endpoints(false, false);
+        assert!(previous.iter().all(|id| endpoints.contains(id)));
+        assert!(!endpoints.contains(&extras::LIVE_SUPPLY_LIMIT));
+        assert_eq!(shape.switches.iter().filter(|s| s.endpoint == extras::TRUE_RADIANT).count(), 1);
+        for (key, target) in [
+            ("opentherm_hot_water_target", "50"),
+            ("radiant_control_enabled", "ON"),
+            ("opentherm_live_supply_limit", "65"),
+        ] {
+            assert!(unit.apply(key, target).is_err());
+        }
     }
 
     #[test]
@@ -1636,7 +1822,8 @@ mod tests {
         let first = version();
         let note = |thread, external| {
             let shape = Shape::of(&unit);
-            note_shape(&matter, &kv, &dir, &shape, &shape.endpoints(thread, external))
+            let network = if thread { "thread" } else { "wifi" };
+            note_shape(&matter, &kv, &dir, network, &shape, &shape.endpoints(thread, external))
         };
         assert!(note(false, false), "none served before");
         assert!(!note(false, false), "the same again");

@@ -48,6 +48,8 @@ const THEMES: &str = "/media/scratch/.unfr0zen/themes";
 /// The crash-loop guard's count (engine::guard), beside the themes: it
 /// outlives a reboot. A theme that has run this long has survived its start.
 const GUARD: &str = "/media/scratch/.unfr0zen/theme.guard";
+/// Whether a frame is being drawn, for the guard's next start in this boot.
+const FRAME: &str = "/var/run/unfr0zen/theme.frame";
 const GUARD_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// While this file is there when the library starts, the CPU painter times
@@ -138,6 +140,7 @@ pub struct NativeState {
     hvac: u32,
     leaf: u32,
     range: u32,
+    twelve_hour: u32,
 }
 impl NativeState {
     fn apply(&self, ui: &mut Ui) -> f32 {
@@ -166,6 +169,7 @@ impl NativeState {
             t.humidity = Some(self.humidity);
         }
         t.leaf_on = self.leaf != 0;
+        ui.clock.twelve_hour = self.twelve_hour != 0;
         t.eco = self.mode == 4;
         // The heat-cool end being edited (1, 2) or picked (3, 4) on the dial.
         (t.range, t.range_editing) = match (self.mode, self.range) {
@@ -418,7 +422,7 @@ impl Engine {
     /// Loads the theme `name` and its fonts, counted by the crash-loop guard
     /// until it has run for GUARD_WINDOW (guard::watch) or failed here.
     fn load(&mut self, name: &str) -> Result<Theme, String> {
-        guard::enter(Path::new(GUARD), name)?;
+        guard::enter(Path::new(GUARD), Path::new(FRAME), name)?;
         let loaded = Theme::load(&Path::new(THEMES).join(name)).and_then(|theme| {
             self.painting.use_fonts(&theme.fonts)?;
             Ok(theme)
@@ -813,8 +817,11 @@ mod tests {
             hvac: 1,
             leaf: 1,
             range: 5,
+            twelve_hour: 1,
         };
+        assert!(!ui.clock.twelve_hour);
         assert_eq!(state.apply(&mut ui), 21.5);
+        assert!(ui.clock.twelve_hour, "the unit's own clock format");
         assert_eq!(ui.thermostat.unit, "C");
         assert_eq!(ui.thermostat.current, 19.25);
         assert_eq!(ui.thermostat.mode, "heat-cool");
@@ -989,6 +996,7 @@ mod tests {
             ("night-rain", "heat", true, false, 2.0, weather("pouring", 5.0)),
             ("dawn", "heat", false, false, 7.4, weather("sunny", 2.0)),
             ("no-weather", "heat", false, false, 12.0, serde_json::json!({})),
+            ("locked", "heat", false, false, 12.0, weather("sunny", 14.0)),
         ];
         for name in names.split(',') {
             let theme = Theme::load(&themes.join(name)).unwrap();
@@ -999,7 +1007,8 @@ mod tests {
             for (scale, &(label, mode, heating, cooling, hour, ref weather)) in
                 ["C", "F"].into_iter().flat_map(|u| scenes.iter().map(move |s| (u, s)))
             {
-                let data = serde_json::json!({"dev": {"temperature_scale": scale, "current_humidity": 41},
+                let data = serde_json::json!({"dev": {"temperature_scale": scale, "current_humidity": 41,
+                        "temperature_lock": label == "locked"},
                     "shared": {"target_temperature_type": mode, "target_temperature": 21.5, "target_temperature_low": 19.5,
                         "target_temperature_high": 24.0, "current_temperature": 20.0, "hvac_heater_state": heating,
                         "hvac_ac_state": cooling, "can_heat": true, "can_cool": true},

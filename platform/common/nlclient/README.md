@@ -20,6 +20,16 @@ The compact ABI, found on the gen 3's 5.6-7, uses 32-byte strings and
 string fields and vtable layout. Its [legacy baseline](tests/legacy/README.md)
 records discovery, linking, output and undo checks.
 
+The screen also carries the OpenTherm supply worker wherever discovery finds
+nlclient's setters of the `heatlinkheat` and `supplytemp` settings: each is
+the function that passes its key to `nlSettings::SetValue` after comparing
+its argument with a field of the globals and storing it there. The worker
+calls the supply setter and reads both fields (`OT_HEAT_OFFSET`,
+`OT_SUPPLY_OFFSET`); without both setters `OT_SUPPLY` is 0 and it never
+runs. It reads the initial setpoint on the UI thread. Each live write checks
+the installation limits, OpenTherm mode and expected current value on that
+thread, then acknowledges the value read back from the field.
+
 The settings menu has one entry per section: **ZIGBEE**, **MATTER**,
 **THEMES**, **SCHEDULE MODE** and **DOOM** right after its first entry, with Schedule
 always present and the others only when that feature was installed
@@ -86,38 +96,78 @@ for Zigbee. Back or completion stops those notifications and restores normal ina
 
 ## The settings menu
 
-On 5.6-7, Matter takes `proinfoscreen` and Schedule takes `update`, which is
-registered but absent from the stock menu. System Info stays stock. The
-27-name array permits Schedule and up to two optional tiles: Zigbee, Matter
-or Doom. The compact ABI has no compatible theme dial; enabling Doom
-alongside both Zigbee and Matter is refused before writes.
+ZIGBEE, MATTER, THEMES, SCHEDULE MODE and DOOM are screens of their own on
+every build: Legal Info's factory (`legalinfo`) builds UNFR0ZEN's screen
+instead, and with it the others, which it adds to nlclient's screen table
+under names no stock screen has (`custom_screen_name` in `src/custom_flow.h`)
+through nlclient's own table addition, the function beside the screen lookup
+that loads the same table and calls `PL_HashTableAdd` (called at its first
+instruction: frame-pointer builds start it with `mov r12, sp`). No other
+stock screen is replaced, so stock code that opens one by name finds the
+stock screen: the Lock page's Add opens Nest app's. Nest app (`account`),
+Software (`update`), Nest Pro (`proinfoscreen`), Nest Protect (`topaz`) and
+Rush Hour Rewards (`utility`), which need Nest's service, leave the menu;
+Lock (`templock`), System Info and the other stock entries stay. The compact
+ABI (5.6-7) has no compatible theme dial, so THEMES is refused there before
+writes.
 
-Each entry on the modern ABI is a stock screen whose factory builds unfr0zen's screen instead
-(`custom_root` in `src/custom_flow.h`): Nest app (`account`) is ZIGBEE,
-Software (`update`) MATTER, Nest Pro (`proinfoscreen`) THEMES, Lock
-(`templock`) DOOM and Legal Info (`legalinfo`) UNFR0ZEN. Those stock screens
-leave the menu; a unit whose Lock was on before setup no longer has the Lock
-entry. The menu is a static list of screen names between two `temperature`
+The menu is a static list of screen names between two `temperature`
 entries, which nlclient reads in a loop of fixed length. The setup rewrites
-the list from the chosen options and shortens the loop's bound to match
-(`crates/unfr0zen-core/src/nlclient/menu.rs`); the stock entries keep their
-order, and the slots past the bound keep valid names for nlclient's lookup of
-a screen by name. Where more than one loop walks the list (6.0-6 also asks each
-listed screen in turn), the bound shortened is the one of the loop that builds
-the menu, which holds the insertion below; the others walk the whole list.
+the list without the entries it leaves out and shortens the loop's bound to
+match (`crates/unfr0zen-core/src/nlclient/menu.rs`); the stock entries keep
+their order, and the slots past the bound keep valid names for nlclient's
+lookup of a screen by name. Where more than one loop walks the list (6.0-6
+also asks each listed screen in turn), the bound shortened is the one of the
+loop that builds the menu, which holds the insertion below; the others walk
+the whole list.
 
-SCHEDULE MODE uses the unused cloud-setup child registration (`appsetup`). The
-native menu's screen lookup is wrapped at its validated construction-loop call:
-at the first entry listed after the Temperature sentinel and the optional
-sections (Doom, or the first stock entry the unit lists, which varies), the
-wrapper inserts SCHEDULE MODE before returning the original screen. All original list slots and
-both temperature sentinels stay.
+The native menu's screen lookup is wrapped at its validated construction-loop
+call: at the first entry listed after the leading Temperature sentinel (the
+first stock entry the unit shows, which varies), the wrapper inserts the
+entries' own screens before returning the original screen. All original list
+slots and both temperature sentinels stay.
 Modern clients use a non-owning screen-pointer vector, grown through the native
 vector helper: inserting at the end, or on the older libstdc++ of 6.0-6 and the gen E's 6.1-9 appending
 (`_M_emplace_back_aux`, `MENU_GROW_APPENDS`); older clients use fixed name and screen arrays with checked
-capacity and live counter invariants. Unknown insertion, lookup or growth shapes
-are refused before patching. No ELF data relocations or additional writable
-payload segments are needed.
+capacity and live counter invariants: 32 names on 5.9, 27 on 5.6-7. The
+entries left out make room for the rest of the list, SCHEDULE MODE and every
+optional entry, whichever stock entries the unit shows; a menu that would not
+fit is refused before writes. Unknown insertion, lookup, growth or
+table-addition shapes are refused before patching. No ELF data relocations or
+additional writable payload segments are needed.
+
+## The temperature lock
+
+nlclient's own Lock page sets the lock (a PIN, then a range or one
+temperature), which nlclient itself enforces; it offers to only while the unit
+is connected and paired with Nest's service. The function choosing the page
+logs why at each exit, then sets the page: returning it on 6.x and the gen E,
+passing it to the page's virtual setter on 5.x. The setup makes each refusal
+("we're not connected", "we're not paired", "we're not paired to phoenix")
+set the lock question's page as "connected and paired" does
+(`crates/unfr0zen-core/src/nlclient/lock.rs`), so a unit locks with no
+account. The lock lives in the device bucket's `temperature_lock`,
+`temperature_lock_pin_hash` (base64 SHA-1 of the PIN followed by the serial),
+`temperature_lock_low_temp` and `temperature_lock_high_temp`, which nestlocal
+also sets.
+
+## The Heat Link check
+
+A Heat Link model (a gen 2 on a Heat Link base, gen 3 Display-3.x and
+Display-5.x, Thermostat E) whose radio nestlocal holds for Zigbee or Thread
+never reaches its Heat Link, and nlclient's wiring check then stops it on a
+Heat Link error (H71 and its neighbours). One function raises them all: it
+calls the error collector it is given (virtual slot 8), then raises each
+error by its index in nlclient's wiring error names, from
+`errorheatlinkconnectionnoheat` (5.6-7 numbers them one past its table).
+Its first check, the thermostat's power (`errorheatlinkconnectionnopower`),
+stays: with Zigbee or Thread the setup makes the function return where that
+check's paths meet (`crates/unfr0zen-core/src/nlclient/heat_link.rs`), where
+6.4-8 returns for a Works With Nest boiler; 6.5-14 has no such mode. One
+word, `pop` or, in a frame pointer build, `ldmdb r11`, restoring what its
+prologue saved; discovery checks nothing between moves sp (or, with a frame
+pointer, r11 and the r12 it is set from) before that point.
+A build with no such function, or more than one, is refused before writes.
 
 ## Screen hand-over
 
@@ -188,11 +238,16 @@ theme itself is drawn in nlclient's own GPU context by a preloaded library
 ## Gen 1 and gen 2 external temperature input
 
 Selecting external temperature on a gen 1 or gen 2 enables the native RCS input and
-the main menu's Active Sensor chooser. It accepts only the reviewed
-5.9.4-5 stock binary (SHA256
-`67596bb71d0225a3b54966e96cc19bc469c0e593ee72e37bfe96fc30a3741bb7`);
-other binaries fail before device writes. Unlike screen discovery, this
-optional patch uses hash-guarded fixed addresses and object offsets.
+the main menu's Active Sensor chooser. Like the settings screens, the patch
+finds every site, call and object field in the stock binary
+(`external_temperature::discover`): testaccess by its log strings, thread
+name and command table, the dormant RCS sample command by its usage text,
+the native post's association gate, the Active Sensor menu and the Settings
+carousel by `remotecomfortscreen`, the thermostat's RCS temperature by its
+backplate fallback log, the globals' screen and layer tables by their NSPR
+hash calls, the RCS views by their log strings, and nlLayer's fields from
+Legal Info's constructor. A binary missing any of them, or with more than
+one candidate, fails before device writes.
 
 nestlocal registers one cloud-associated virtual sensor, with the same
 persistent identity and room assignment used on gen 3. The TCP transport
@@ -341,7 +396,7 @@ crate, use the Rust example:
 
 ```sh
 cargo run -p unfr0zen-core --bin nlclient -- \
-  .work/firmware/nlclient-gen3-2025 build/custom-screen.o build/nlclient-screen
+  .work/firmware/nlclient-gen3-6.4-8 build/custom-screen.o build/nlclient-screen
 ```
 
 QEMU testing uses a matching isolated NAND. Physical QR scanning, Matter

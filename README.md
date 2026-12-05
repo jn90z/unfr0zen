@@ -4,8 +4,7 @@
 
 # unfr0zen
 
-**Root and free the Nest Learning Thermostat over USB: local control over MQTT, Matter (Wi-Fi, Thread) or Zigbee, no
-Google cloud needed.**
+**Remove any cloud dependency from your Nest Learning Thermostat over the communication protocol of your choice: MQTT, Matter (Wi-Fi, Thread) or Zigbee, giving you back full control of the hardware you own.**
 
 [![Build](https://dl.circleci.com/status-badge/img/gh/unfr0zen/unfr0zen/tree/main.svg?style=shield)](https://dl.circleci.com/status-badge/redirect/gh/unfr0zen/unfr0zen/tree/main)
 [![GitHub Release](https://img.shields.io/github/v/release/unfr0zen/unfr0zen?include_prereleases&color=06b6d4)](https://github.com/unfr0zen/unfr0zen/releases)
@@ -61,9 +60,12 @@ in to Home Assistant on your own network.
 <sub>No other model is supported: not the Nest Thermostat 4th Generation, any other Nest thermostat, or another make.</sub>
 
 - **External temperature:** the thermostat regulates from a temperature you send
-  it over MQTT, Matter or Zigbee (any thermometer in Home Assistant). Official
-  Nest Temperature Sensors are not supported: on the 3rd generation the option
-  turns Bluetooth off, and the 1st and 2nd generation never had them.
+  it over MQTT, Matter or Zigbee (any thermometer in Home Assistant).
+- **Official Nest Temperature Sensors:** the 3rd-generation Nest Learning Thermostat and
+  Nest Thermostat E keep the sensors you paired before installing unfr0zen. You
+  can continue using them when the thermostat has Bluetooth access. Pairing a
+  new official sensor after installation is currently unsupported.
+  [Bluetooth options and sensor limits](https://unfr0zen.com/integrations/#paired-sensors)
 - **1st generation:** it has to be opened up to reach USB download mode: see the
   [install guide](https://unfr0zen.com/install/#gen1). It has no Zigbee, no
   Matter over Thread and no USB shell.
@@ -77,12 +79,12 @@ units whose Wi-Fi has failed.
 
 ### Tested firmware
 
-| Device                                    | Nest firmware                                       |
-| ----------------------------------------- | --------------------------------------------------- |
-| Nest Thermostat E                         | 6.1-9, 6.3-5, 6.5-14                                |
-| Nest Learning Thermostat (3rd generation) | 5.6-7, 5.9.4-5, 6.0-6, 6.2-27, 6.3-5, 6.4-8, 6.5-14 |
-| Nest Learning Thermostat (2nd generation) | 5.9.1-6, 5.9.4-5                                    |
-| Nest Learning Thermostat (1st generation) | 5.9.4-5                                             |
+| Device                                    | Nest firmware                                                         |
+| ----------------------------------------- | --------------------------------------------------------------------- |
+| Nest Thermostat E                         | 6.1-9, 6.3-5, 6.5-14                                                  |
+| Nest Learning Thermostat (3rd generation) | 5.6-7, 5.9.1-6, 5.9.4-5, 5.9.5-2, 6.0-6, 6.2-27, 6.3-5, 6.4-8, 6.5-14 |
+| Nest Learning Thermostat (2nd generation) | 5.9.1-6, 5.9.4-5                                                      |
+| Nest Learning Thermostat (1st generation) | 5.9.4-5                                                               |
 
 Other versions aren't blocked: unfr0zen sets them up by their structure and
 keeps the stock nlclient beside the run log. Running a version not listed here?

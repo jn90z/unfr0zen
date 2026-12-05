@@ -1,49 +1,27 @@
 //! nestlocal stands in for Nest's service on the thermostat itself and
-//! bridges it to Home Assistant over MQTT.
+//! bridges it to home automation over MQTT, Matter and Zigbee.
 
 // matter/'s handler chain is a deeply nested type.
 #![recursion_limit = "256"]
 
-mod arp;
-mod bridge;
-mod brightness;
-mod clock;
 mod cloud;
-mod commands;
-use nestlocal::device;
-mod doom;
-mod durable;
-mod entropy;
-mod fetch;
 mod flags;
-mod heatlink;
-mod hotwater;
-mod json;
-mod liveness;
-mod logger;
 mod matter;
 mod mqtt;
-mod mqtttls;
-mod naming;
-mod network;
-mod nlsettings;
-mod occupancy;
-mod package;
-mod power;
-mod schedule;
-mod schedule_control;
-mod scratch;
-mod screen;
+mod nlclient;
 mod sensor;
-mod settings_ui;
-mod store;
-mod structure;
-mod theme;
-mod thread_sleep;
+mod system;
+mod thermostat;
 mod update;
-mod wake;
-mod weather;
 mod zigbee;
+
+use nestlocal::device;
+
+use cloud::{liveness, store, structure, weather};
+use nlclient::{brightness, doom, eventlog, screen, settings_ui, theme};
+use system::{clock, entropy, logger, network, power, wake};
+use thermostat::{bridge, heatlink, motion, naming};
+use update::scratch;
 
 use std::sync::Arc;
 
@@ -54,11 +32,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 /// stand-in is in place, where one is needed.
 const NLCLIENT_MAY_START: &str = "nlclient-may-start";
 
-/// Matter's BLE has the chip and nlclient's own BLE is off: nlclient still
-/// loads firmware into the chip as it starts, so it must find the stand-in.
-#[cfg(target_os = "linux")]
-fn matter_takes_ble(config: &flags::Config) -> bool {
-    config.matter && sensor::port::stock_ble_off().unwrap_or(false)
+/// Whether nestlocal holds the gen 3's BLE chip, nlclient talking to its
+/// stand-in: for the external thermometer, and for Matter's pairing to borrow.
+fn holds_da14580(config: &flags::Config) -> bool {
+    config.external_temperature || config.matter
 }
 
 /// rustls's cryptography: ring, for the server and the broker alike.
@@ -161,7 +138,7 @@ fn main() {
     }
 
     #[cfg(target_os = "linux")]
-    if let (true, Some(ble)) = (config.external_temperature || matter_takes_ble(&config), device::current().da14580()) {
+    if let (true, Some(ble)) = (holds_da14580(&config), device::current().da14580()) {
         if let Err(e) = sensor::port::start_holder(ble.uart) {
             logf!("BLE stand-in: {e}");
         }
@@ -178,6 +155,23 @@ fn main() {
     runtime.block_on(run(config));
 }
 
+/// Physical sensors nlclient can hear with the configured Bluetooth owner.
+fn paired_slots(config: &flags::Config, ble: Option<&device::Ble>) -> Option<usize> {
+    if matches!(ble?, device::Ble::Hci(_)) {
+        return Some(6 - usize::from(config.external_temperature));
+    }
+    if !holds_da14580(config) {
+        return Some(6);
+    }
+    // nestlocal relays the gen 3's chip to nlclient for its paired sensors,
+    // with nlclient's own BLE on, as setup leaves it.
+    #[cfg(target_os = "linux")]
+    if sensor::port::stock_ble_off().unwrap_or(false) {
+        return Some(0);
+    }
+    Some(6 - usize::from(config.external_temperature))
+}
+
 /// nlclient's settings file, as it should be when nlclient starts.
 fn prepare_settings(config: &flags::Config) {
     let path = &config.settings;
@@ -187,14 +181,24 @@ fn prepare_settings(config: &flags::Config) {
         Err(e) => fatal!("{e}"),
     }
     let identity = std::path::Path::new(&config.external_temperature_store);
+    let slots = paired_slots(config, device::current().ble.as_ref());
+    let where_id = if slots.is_some() || config.external_temperature {
+        let store = store::Store::new(&config.state);
+        let settings = device::current().omap().then_some(std::path::Path::new(path));
+        sensor::where_id(&store, &config.serial, settings)
+    } else {
+        None
+    };
+    if let Some(slots) = slots {
+        if let Err(e) = sensor::paired::prepare(config, slots, where_id.as_deref()) {
+            logf!("paired sensors: {e}");
+        }
+    }
     if !config.external_temperature {
         if let Err(e) = sensor::forget_settings(identity, std::path::Path::new(path)) {
             logf!("external temperature: {e}");
         }
     } else if device::current().ble.is_some() || device::current().omap() {
-        let store = store::Store::new(&config.state);
-        let settings = device::current().omap().then_some(std::path::Path::new(path));
-        let where_id = sensor::where_id(&store, &config.serial, settings);
         if let Err(e) =
             sensor::prepare_settings(identity, std::path::Path::new(path), &config.serial, where_id.as_deref())
         {
@@ -236,14 +240,15 @@ fn start_sensor(config: &flags::Config, store: &Arc<store::Store>) -> Option<Arc
         // Its Sensors view lists the sensor under the room, so it follows a move.
         sensor::keep_location(store, &config.serial, &sensor.bucket);
     } else {
-        sensor::keep_selected(store, &config.serial, &sensor);
+        sensor::keep_selected(store, &config.serial, Some(&sensor));
     }
     let (known, shared) = (store.clone(), format!("shared.{}", config.serial));
     sensor.introduce_with(move || known.get(&shared)?.value.get("current_temperature")?.as_f64());
     #[cfg(target_os = "linux")]
     {
         let result = match &device.ble {
-            Some(device::Ble::Da14580(chip)) => sensor::port::start(Some(sensor.clone()), chip, config.matter),
+            // run() starts it, with or without the sensor.
+            Some(device::Ble::Da14580(_)) => Ok(()),
             Some(device::Ble::Hci(hci)) => sensor::hci::start(sensor.clone(), hci),
             None => sensor::socket::start(sensor.clone(), store.clone(), config.serial.clone()),
         };
@@ -260,13 +265,20 @@ async fn run(config: flags::Config) {
     let store = store::Store::new(&config.state);
     structure::ensure_structure(&store, &config.serial);
     tokio::spawn(store.clone().save_changes());
+    let paired_keys = paired_slots(&config, device::current().ble.as_ref())
+        .map(|slots| sensor::paired::start(&config, &store, slots));
     let sensor = start_sensor(&config, &store);
+    if paired_keys.is_some() && sensor.is_none() {
+        sensor::keep_selected(&store, &config.serial, None);
+    }
     #[cfg(target_os = "linux")]
-    if let (true, false, Some(ble)) =
-        (matter_takes_ble(&config), config.external_temperature, device::current().da14580())
-    {
-        if let Err(e) = sensor::port::start(None, ble, true) {
-            logf!("matter BLE: stand-in: {e}");
+    if let (true, Some(ble)) = (holds_da14580(&config), device::current().da14580()) {
+        // The relay for paired physical sensors; without any, the stand-in,
+        // and the real chip sleeps.
+        let relay =
+            paired_keys.is_some() && !sensor::port::stock_ble_off().unwrap_or(false) && sensor::paired::any(&config);
+        if let Err(e) = sensor::port::start(sensor.clone(), ble, relay) {
+            logf!("BLE stand-in: {e}");
         }
     }
     // nestlocal.init holds nlclient back until here; its first commit takes
@@ -329,7 +341,18 @@ async fn run(config: flags::Config) {
         tokio::spawn(updates.keep_checking());
     }
     if let Some(bridge) = &integration {
-        occupancy::watch(bridge.occupancy.clone(), occupancy::EVENT_LOG.into());
+        let mut readers: Vec<Arc<dyn eventlog::Reader>> = vec![bridge.occupancy.clone()];
+        if paired_keys.is_some() {
+            readers.push(bridge.readings.clone());
+        }
+        if !config.zigbee && !config.matter_thread && !wwn_boiler {
+            bridge.opentherm.settings(config.settings.clone().into());
+            readers.push(bridge.opentherm.clone());
+        }
+        eventlog::watch(readers, config.event_log.clone().into());
+        if let Some(uart) = device::current().backplate_uart {
+            let _ = bridge.motion.set(Arc::new(motion::Motion::new(uart)));
+        }
         brightness::watch(bridge.brightness.clone());
         power::watch(bridge.power.clone());
         bridge.wake_for_boost();
@@ -344,7 +367,7 @@ async fn run(config: flags::Config) {
                 .to_string(),
         };
         let (broker, tls) =
-            mqtttls::broker(&config.mqtt, config.mqtt_tls, &config.mqtt_ca).unwrap_or_else(|e| fatal!("{e}"));
+            mqtt::tls::broker(&config.mqtt, config.mqtt_tls, &config.mqtt_ca).unwrap_or_else(|e| fatal!("{e}"));
         bridge.run(&broker, &config.mqtt_user, &password, tls);
         broker_port = Some(broker.port);
     }
@@ -356,7 +379,9 @@ async fn run(config: flags::Config) {
     }
     if !config.wake_iface.is_empty() {
         let bridge = bridge.clone().filter(|_| broker_port.is_some());
-        let holding = bridge.clone();
+        // Work a command started keeps the unit up, MQTT or not: a supply
+        // write that came over Matter or Zigbee, an update.
+        let busy = integration.clone();
         wake::start(
             broker_port,
             config.matter,
@@ -367,7 +392,7 @@ async fn run(config: flags::Config) {
                     bridge.woke()
                 }
             },
-            move || holding.as_ref().is_some_and(|bridge| bridge.holds_awake()),
+            move || busy.as_ref().is_some_and(|b| b.holds_awake()),
         );
     }
     if let Err(e) = settings_ui::init(config.matter, config.zigbee, config.doom, config.themes) {
@@ -409,6 +434,7 @@ async fn run(config: flags::Config) {
         origin: config.origin,
         verbose: config.verbose,
         hold: config.hold,
+        paired_keys,
         display_replay: std::sync::Mutex::new(Some(format!("device.{}", config.serial))),
     });
     let stopped = cloud.serve(&config.listen, tls).await;
@@ -417,6 +443,38 @@ async fn run(config: flags::Config) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn thermostat_e_keeps_official_sensor_slots_with_shared_bluetooth() {
+        use super::{device, flags, paired_slots};
+        let hci = device::Ble::Hci(device::Hci { uart: "/dev/ttyble0", alias: "serial-ble0" });
+        let mut config = flags::parse(&[]).ok().unwrap();
+        for matter in [false, true] {
+            config.matter = matter;
+            for external in [false, true] {
+                config.external_temperature = external;
+                assert_eq!(paired_slots(&config, Some(&hci)), Some(if external { 5 } else { 6 }));
+                assert_eq!(paired_slots(&config, None), None);
+            }
+        }
+    }
+
+    #[test]
+    fn gen_three_keeps_official_sensor_slots_beside_matter_and_the_thermometer() {
+        use super::{device, flags, paired_slots};
+        let da14580 = device::Ble::Da14580(device::Da14580 {
+            uart: "/dev/ttyble0",
+            node: "/dev/ttymxc4",
+            reset: "/sys/bus/platform/devices/0.ble0-da14580-gpios/reset",
+            firmware: "/usr/share/dialog/data/firmware/nl_ble_peripheral_app_firmware.bin",
+        });
+        let mut config = flags::parse(&[]).ok().unwrap();
+        for (external, matter, slots) in [(false, false, 6), (false, true, 6), (true, false, 5), (true, true, 5)] {
+            config.external_temperature = external;
+            config.matter = matter;
+            assert_eq!(paired_slots(&config, Some(&da14580)), Some(slots));
+        }
+    }
+
     #[test]
     fn a_panic_on_any_thread_ends_the_process() {
         if std::env::var_os("NESTLOCAL_PANIC_CHILD").is_some() {

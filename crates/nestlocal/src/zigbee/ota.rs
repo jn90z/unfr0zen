@@ -3,11 +3,11 @@
 //! the coordinator for an image a few minutes after it starts, then daily,
 //! and whenever the coordinator notifies it of one. An image newer than the
 //! unfr0zen it runs (update::matter_version numbers both) is downloaded,
-//! given to the update engine (update.rs) once the coordinator says to
+//! given to the update engine (update/) once the coordinator says to
 //! apply it, and the unit restarts into it.
 //!
 //! The image is the Zigbee OTA image inside the release's package for
-//! the device (package.rs), which the coordinator sends from its Zigbee
+//! the device (update/package.rs), which the coordinator sends from its Zigbee
 //! header on. Its first sub-element, in the first blocks, is the package's
 //! URL, and the unit fetches the package from it over Wi-Fi, asking the
 //! coordinator for a block every 10 s meanwhile so its session lasts; with
@@ -15,7 +15,7 @@
 //! the whole image comes over Zigbee a page at a time, kept on the scratch
 //! volume as it arrives (PART), so a transfer cut short resumes where it
 //! stopped when the coordinator offers the same image again. The bundle in
-//! it is then checked as package.rs checks it.
+//! it is then checked as update/package.rs checks it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use super::ezsp::Ezsp;
 use super::{zcl, COORDINATOR, COORDINATOR_ENDPOINT, THERMOSTAT_ENDPOINT};
 use crate::logf;
-use crate::package::{self, ZigbeeImage, ZIGBEE_HEAD as HEAD};
+use crate::update::package::{self, ZigbeeImage, ZIGBEE_HEAD as HEAD};
 use crate::update::{self, Updates};
 
 pub const CLUSTER: u16 = 0x0019;
@@ -42,6 +42,19 @@ mod command {
     pub const IMAGE_BLOCK_RESPONSE: u8 = 0x05;
     pub const UPGRADE_END: u8 = 0x06;
     pub const UPGRADE_END_RESPONSE: u8 = 0x07;
+}
+
+/// The client's attributes a server reads.
+mod attribute {
+    pub const CURRENT_FILE_VERSION: u16 = 0x0002;
+    pub const IMAGE_UPGRADE_STATUS: u16 = 0x0006;
+}
+
+/// ImageUpgradeStatus values.
+mod upgrade_status {
+    pub const NORMAL: u8 = 0x00;
+    pub const DOWNLOAD_IN_PROGRESS: u8 = 0x01;
+    pub const DOWNLOAD_COMPLETE: u8 = 0x02;
 }
 
 mod status {
@@ -319,6 +332,23 @@ impl Ota {
         let mut payload = vec![status];
         payload.extend(self.image(version));
         self.send(ezsp, to, command::UPGRADE_END, &payload).map(drop)
+    }
+
+    /// The answer to a server's read of this client's attributes; None for
+    /// any other frame. A unit with no update engine runs no known file
+    /// version: 0xFFFFFFFF.
+    pub fn read(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        zcl::client_read(frame, |id| match id {
+            attribute::CURRENT_FILE_VERSION => {
+                Some(zcl::Value::U32(if self.running == 0 { u32::MAX } else { self.running }))
+            }
+            attribute::IMAGE_UPGRADE_STATUS => Some(zcl::Value::Enum8(match &self.session {
+                None => upgrade_status::NORMAL,
+                Some(s) if s.ended.is_none() => upgrade_status::DOWNLOAD_IN_PROGRESS,
+                Some(_) => upgrade_status::DOWNLOAD_COMPLETE,
+            })),
+            _ => None,
+        })
     }
 
     /// A command from the OTA server to the thermostat's endpoint.
@@ -669,7 +699,7 @@ impl Ota {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::package::tests::zigbee_image;
+    use crate::update::package::tests::zigbee_image;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("nestlocal-zigbee-ota-{}-{name}", std::process::id()));
@@ -804,6 +834,32 @@ mod tests {
             session: Some(Session::open(&dir.join("part"), (0, 1), 0x0005_0281, size).unwrap()),
             draining: None,
         }
+    }
+
+    #[test]
+    fn a_server_reads_the_running_version_and_the_upgrade_status() {
+        const READ: [u8; 7] = [0x18, 3, 0x00, 0x02, 0x00, 0x06, 0x00];
+        let answer = |version: u32, status: u8| {
+            let mut out = vec![0x10, 3, 0x01, 0x02, 0x00, 0x00, 0x23];
+            out.extend(version.to_le_bytes());
+            out.extend([0x06, 0x00, 0x00, 0x30, status]);
+            out
+        };
+        let dir = scratch("read");
+        let mut ota = in_session(&dir, 1000);
+        ota.session = None;
+        // No version known: 0xFFFFFFFF.
+        assert_eq!(ota.read(&READ), Some(answer(u32::MAX, upgrade_status::NORMAL)));
+        ota.running = 0x0006_0200;
+        assert_eq!(ota.read(&READ), Some(answer(0x0006_0200, upgrade_status::NORMAL)));
+        let mut ota = in_session(&dir, 1000);
+        ota.running = 0x0006_0200;
+        assert_eq!(ota.read(&READ), Some(answer(0x0006_0200, upgrade_status::DOWNLOAD_IN_PROGRESS)));
+        ota.session.as_mut().unwrap().ended = Some(Instant::now());
+        assert_eq!(ota.read(&READ), Some(answer(0x0006_0200, upgrade_status::DOWNLOAD_COMPLETE)));
+        // A server's command is no read.
+        assert_eq!(ota.read(&[0x19, 3, command::IMAGE_NOTIFY, 0x00, 0x64]), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

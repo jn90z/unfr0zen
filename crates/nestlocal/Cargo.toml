@@ -6,6 +6,7 @@ edition.workspace = true
 description = "Nest's service stood in for on the thermostat itself, bridged to Home Assistant over MQTT"
 
 [dependencies]
+nest-sensors = { path = "sensors" }
 aes = "0.9"
 bytes = "1"
 ccm = "0.6"
@@ -26,6 +27,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The temperature lock's PIN hash, as nlclient checks it (commands.rs).
+sha1 = "0.10"
 # The scratch volume's manifest (scratch.rs).
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync", "io-util", "fs"] }
@@ -58,3 +61,6 @@ if-addrs = "0.15"
 rand = { version = "0.10", features = ["std", "std_rng", "thread_rng"] }
 socket2 = "0.6"
 zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"

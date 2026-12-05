@@ -7,12 +7,12 @@ A theme draws in nlclient's own GLES2 context, on the GPU, at the panel's rate
 while it moves, or on the CPU where nlclient draws there. nlclient keeps the
 ring, the button, the menus and the setpoints.
 
-| Part                                               | What it does                                                                                                                                                                                                                                                                                         |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `theme.c` → `/nestlabs/lib/libunfr0zen-theme.so`   | Preloaded into nlclient beside `liblocalcloud.so`. Hooks the dial's, its figures', the background's and the thermostat screen's vtable slots, replaces the dial's draw with the theme's, and asks nlclient for a redraw each frame while the theme moves, about once a second while it stands still. |
-| `crates/nestlocal-theme` → `libnestlocal_theme.so` | The theme host and painters (femtovg and batched quads on the GPU, tiny-skia on the CPU; LuaJIT), loaded by the preload on nlclient's UI thread.                                                                                                                                                     |
-| `crates/nestlocal/src/theme.rs` (`-themes`)        | Offers the installed themes in Settings → Themes, keeps the choice in `/media/data/nestlocal.theme`, and hands the library the theme with the device and shared buckets, the fields of MQTT's state topic and Home Assistant's weather.                                                              |
-| `unfr0zen-core`'s `nlclient::theme`                | Writes `/etc/unfr0zen/theme.bindings` for the unit's stock nlclient at setup.                                                                                                                                                                                                                        |
+| Part                                                 | What it does                                                                                                                                                                                                                                                                                         |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `theme.c` → `/nestlabs/lib/libunfr0zen-theme.so`     | Preloaded into nlclient beside `liblocalcloud.so`. Hooks the dial's, its figures', the background's and the thermostat screen's vtable slots, replaces the dial's draw with the theme's, and asks nlclient for a redraw each frame while the theme moves, about once a second while it stands still. |
+| `crates/nestlocal-theme` → `libnestlocal_theme.so`   | The theme host and painters (femtovg and batched quads on the GPU, tiny-skia on the CPU; LuaJIT), loaded by the preload on nlclient's UI thread.                                                                                                                                                     |
+| `crates/nestlocal/src/nlclient/theme.rs` (`-themes`) | Offers the installed themes in Settings → Themes, keeps the choice in `/media/data/nestlocal.theme`, and hands the library the theme with the device and shared buckets, the fields of MQTT's state topic and Home Assistant's weather.                                                              |
+| `unfr0zen-core`'s `nlclient::theme`                  | Writes `/etc/unfr0zen/theme.bindings` for the unit's stock nlclient at setup.                                                                                                                                                                                                                        |
 
 ## How the theme is drawn
 
@@ -80,7 +80,9 @@ the library itself failing draws stock until nestlocal publishes a new
 `theme.native.json`, when it is tried again. A theme nlclient does not survive
 3 starts in a row is refused until it is picked again
 (`/media/scratch/.unfr0zen/theme.guard`), or until a setup or update, which
-installs the themes anew, forgets the count.
+installs the themes anew, forgets the count. A start that ended with no frame
+drawing, earlier in the same boot (`/var/run/unfr0zen/theme.frame`), was
+nlclient stopped from outside, and does not count.
 
 Redraws go through nlclient's event queue as a handler returning nlClient's
 redraw result (1), which draws only while the display is lit: never the

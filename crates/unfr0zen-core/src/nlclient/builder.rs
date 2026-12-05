@@ -58,39 +58,39 @@ pub fn build(source: &[u8], object: &[u8], sections: &[super::menu::Section]) ->
         ("layout_MENU_SCREENS_REGISTER".into(), insertion.screens_register),
         ("layout_MENU_NEXT_REGISTER".into(), insertion.next_register),
         ("layout_MENU_GROW_APPENDS".into(), u32::from(insertion.appends)),
+        ("native_screen_add".into(), insertion.add),
+        ("layout_SECTIONS".into(), insertion.sections),
     ]);
     externals.extend(menu_bindings.clone());
     externals.entry("native_rename".into()).or_insert(0);
+    externals.entry("native_ot_supply_set".into()).or_insert(0);
     let handover = discovery::handover(&discovery);
     externals.extend(discovery::handover_externals(&discovery));
     let fb = discovery.framebuffer.as_ref().filter(|_| handover == 2);
     externals.extend(discovery.layout.iter().map(|(k, &v)| (format!("layout_{k}"), v)));
     let linked = linker::link(object, address, &externals)?;
-    // Each entry's stock screen builds unfr0zen's instead (custom_root).
+    // The stock factory that builds unfr0zen's screens instead (custom_root).
     let factories = discovery::screen_factories(&elf)?;
-    let mut branches = Vec::new();
-    for name in super::menu::hosts(source).iter().copied().chain([super::menu::schedule_host(source)]) {
-        let factory =
-            *factories.get(name).ok_or_else(|| crate::Error::Device(format!("no {name} screen registration")))?;
-        let factory_offset = elf.offset(factory)?;
-        let old = bytes(source, factory_offset, 4)?;
-        if word(old, 0)? >> 24 == 0xea {
-            return device(format!("{name} factory is already patched"));
-        }
-        let delta = linked.entry as i64 - factory as i64 - 8;
-        if delta % 4 != 0 || !(-(1 << 25)..(1 << 25)).contains(&delta) {
-            return device("ARM factory branch out of range or unaligned");
-        }
-        let branch = 0xea000000 | ((delta >> 2) as u32 & 0xffffff);
-        branches.push((name, factory, factory_offset, hex(old), branch));
+    let name = super::menu::HOST;
+    let factory = *factories.get(name).ok_or_else(|| crate::Error::Device(format!("no {name} screen registration")))?;
+    let factory_offset = elf.offset(factory)?;
+    let old = bytes(source, factory_offset, 4)?;
+    if word(old, 0)? >> 24 == 0xea {
+        return device(format!("{name} factory is already patched"));
     }
+    let delta = linked.entry as i64 - factory as i64 - 8;
+    if delta % 4 != 0 || !(-(1 << 25)..(1 << 25)).contains(&delta) {
+        return device("ARM factory branch out of range or unaligned");
+    }
+    let branch = 0xea000000 | ((delta >> 2) as u32 & 0xffffff);
+    let branches = [(name, factory, factory_offset, hex(old), branch)];
     // Room for the payload from the start: growing a copy of the source would double it.
     let mut output = Vec::with_capacity(offset.max(source.len()) + linked.bytes.len());
     output.extend_from_slice(source);
     for (_, _, factory_offset, _, branch) in &branches {
         output[*factory_offset..factory_offset + 4].copy_from_slice(&branch.to_le_bytes());
     }
-    let mut settings_menu = super::menu::arrange(source, &mut output, sections)?;
+    let mut settings_menu = super::menu::arrange(source, &mut output)?;
     let delta = linked.symbols["custom_menu_lookup"] as i64 - insertion.call as i64 - 8;
     if delta % 4 != 0 || !(-(1 << 25)..(1 << 25)).contains(&delta) {
         return device("ARM menu insertion call out of range or unaligned");
@@ -98,6 +98,12 @@ pub fn build(source: &[u8], object: &[u8], sections: &[super::menu::Section]) ->
     let at = elf.offset(insertion.call)?;
     output[at..at + 4].copy_from_slice(&(0xeb000000 | ((delta >> 2) as u32 & 0xffffff)).to_le_bytes());
     settings_menu["insertion"] = serde_json::json!(&insertion);
+    // The Lock page offers to lock without Nest's service.
+    let lock_gate = super::lock::exits(&elf)?;
+    for &(address, word) in &lock_gate {
+        let at = elf.offset(address)?;
+        output[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
     settings_menu["bindings"] = serde_json::json!(&menu_bindings);
     for bucket in ["device", "shared", "schedule"] {
         let slot = elf.offset(discovery.anchors[&format!("{bucket}_commit_slot")])?;
@@ -150,7 +156,8 @@ pub fn build(source: &[u8], object: &[u8], sections: &[super::menu::Section]) ->
         "payload_address":address,"payload_offset":offset,"payload_size":linked.bytes.len(),"entry":linked.entry,
         "symbols":linked.symbols,"native_api":discovery.native_api,"discovery":discovery,
         "image":"/nestlabs/share/images/G_unfr0zen_192px.png","runtime_directory":"/var/run/unfr0zen","wheel_trace":false,
-        "handover":handover,"dial":discovery.dial,"swap_call":discovery.anchors.get("swap_call_slot"),"settings_menu":settings_menu
+        "handover":handover,"dial":discovery.dial,"swap_call":discovery.anchors.get("swap_call_slot"),"settings_menu":settings_menu,
+        "lock_gate":lock_gate
     });
     let journal = Patch::journal(source, &output)?;
     if !Patch::parse(&journal)?.reproduces(source, &output) {

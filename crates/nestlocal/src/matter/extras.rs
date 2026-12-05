@@ -18,14 +18,33 @@ use rs_matter::tlv::{Nullable, TLVBuilderParent, ToTLVArrayBuilder, ToTLVBuilder
 use rs_matter::with;
 
 use super::{failed, Nest, THERMOSTAT};
-use crate::bridge;
+use crate::thermostat::bridge;
 
+pub const TRUE_RADIANT: u16 = 75;
+pub const LIVE_SUPPLY_LIMIT: u16 = 79;
+pub const DHW_TARGET: u16 = 77;
+pub const RADIANT_DURATION: u16 = 76;
 pub const BACKPLATE: u16 = 2;
+
+pub const BOILER_TEMPERATURES: &[(u16, &str, &str)] = &[
+    (64, "flow_temperature", "Boiler flow temperature"),
+    (65, "return_temperature", "Boiler return temperature"),
+    (66, "hot_water_temperature", "Boiler hot water temperature"),
+    (67, "outdoor_temperature", "Boiler outdoor temperature"),
+    (68, "requested_flow_temperature", "Requested boiler flow"),
+    (69, "max_supply_temperature", "Maximum supply temperature"),
+    (70, "controller_boiler_temperature", "Controller boiler temperature"),
+    (71, "heating_min_setpoint", "Minimum heating setpoint"),
+    (72, "heating_max_setpoint", "Maximum heating setpoint"),
+    (73, "hot_water_min_setpoint", "Minimum hot water setpoint"),
+    (74, "hot_water_max_setpoint", "Maximum hot water setpoint"),
+];
 pub const BATTERY: u16 = 3;
 pub const FAN: u16 = 4;
 pub const FAN_TIMER: u16 = 5;
 pub const EXTERNAL_TEMPERATURE: u16 = 6;
 pub const TEMPERATURE_SOURCE: u16 = 7;
+pub const PAIRED_SENSOR: u16 = 9;
 /// The first switch's endpoint; the others follow.
 pub const SWITCHES: u16 = 10;
 /// The hot water switches' endpoints, past the others: a Heat Link can
@@ -45,6 +64,19 @@ pub const SCREEN_TIMEOUT: u16 = 48;
 pub const SCREEN_BRIGHTNESS: u16 = 49;
 /// The home screen theme, with -themes.
 pub const THEME: u16 = 50;
+/// Motion seen elsewhere, where the unit has a backplate UART for it.
+pub const MOTION: u16 = 51;
+/// A heat pump's settings: Heat Pump Balance, the aux heat lockout (with
+/// aux heat) and the compressor lockout, as choices; emergency heat mode,
+/// wired, a switch.
+pub const HEAT_PUMP_BALANCE: u16 = 52;
+pub const AUX_LOCKOUT: u16 = 53;
+pub const COMPRESSOR_LOCKOUT: u16 = 54;
+pub const EMERGENCY_HEAT: u16 = 55;
+/// The temperature lock's range: its low, then its high, as choices. The
+/// lock itself is the thermostat's keypad lockout (Display).
+pub const LOCK_LOW: u16 = 56;
+pub const LOCK_HIGH: u16 = 57;
 
 /// The screen timeout's choices, seconds: presets of MQTT's number.
 const SCREEN_SECONDS: [i64; 8] = [10, 15, 30, 45, 60, 120, 300, 600];
@@ -61,6 +93,9 @@ pub struct Switch {
     pub key: &'static str,
     pub name: &'static str,
 }
+
+pub const RADIANT_SWITCH: Switch =
+    Switch { endpoint: TRUE_RADIANT, key: "radiant_control_enabled", name: "True Radiant" };
 
 /// The switches this unit's equipment has, as MQTT discovery offers them.
 pub fn switches(nest: &Nest) -> Vec<Switch> {
@@ -105,6 +140,16 @@ pub fn switches(nest: &Nest) -> Vec<Switch> {
         Switch { endpoint: SCREEN_ALWAYS_ON, key: "screen_always_on", name: "Screen always on" },
         Switch { endpoint: SCREEN_BRIGHTNESS_AUTO, key: "screen_brightness_auto", name: "Screen brightness auto" },
     ]);
+    // Reads off: turning it on reports motion to the unit (thermostat/motion.rs).
+    if nest.bridge.motion.get().is_some() {
+        switches.push(Switch { endpoint: MOTION, key: "motion", name: "Motion" });
+    }
+    if view.device_flag("has_emer_heat") {
+        switches.push(Switch { endpoint: EMERGENCY_HEAT, key: "emer_heat_enable", name: "Emergency heat mode" });
+    }
+    if nest.bridge.opentherm.snapshot().true_radiant(&view.dev) {
+        switches.push(RADIANT_SWITCH);
+    }
     switches
 }
 
@@ -176,7 +221,8 @@ impl relative_humidity_measurement::ClusterHandler for Humidity {
     }
 }
 
-/// The unit's display in °C or °F.
+/// The unit's display in °C or °F, and its keypad lockout: the temperature
+/// lock, which takes a PIN set first (MQTT, Zigbee, or the unit).
 pub struct Display {
     pub dataver: Dataver,
     pub nest: Arc<Nest>,
@@ -208,11 +254,16 @@ impl ui_config::ClusterHandler for Display {
     }
 
     fn keypad_lockout(&self, _ctx: impl ReadContext) -> Result<ui_config::KeypadLockoutEnum, Error> {
-        Ok(ui_config::KeypadLockoutEnum::NoLockout)
+        Ok(if self.nest.view().device_flag(crate::thermostat::commands::LOCK_ON) {
+            ui_config::KeypadLockoutEnum::Lockout1
+        } else {
+            ui_config::KeypadLockoutEnum::NoLockout
+        })
     }
 
-    fn set_keypad_lockout(&self, _ctx: impl WriteContext, _value: ui_config::KeypadLockoutEnum) -> Result<(), Error> {
-        Err(ErrorCode::UnsupportedAccess.into())
+    fn set_keypad_lockout(&self, _ctx: impl WriteContext, value: ui_config::KeypadLockoutEnum) -> Result<(), Error> {
+        let on = !matches!(value, ui_config::KeypadLockoutEnum::NoLockout);
+        self.nest.apply("temperature_lock", if on { "ON" } else { "OFF" }).map_err(failed)
     }
 }
 
@@ -227,16 +278,29 @@ impl temperature_measurement::ClusterHandler for Backplate {
 
     dataver!();
 
-    fn measured_value(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
+    fn measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
+        if let Some(&(_, key, _)) = BOILER_TEMPERATURES.iter().find(|x| x.0 == ctx.attr().endpoint_id) {
+            let value = self
+                .nest
+                .bridge
+                .opentherm
+                .snapshot()
+                .values
+                .get(key)
+                .and_then(|v| v.as_f64())
+                .map(|c| (c * 100.0).round())
+                .filter(|v| (-27315.0..=32767.0).contains(v));
+            return Ok(Nullable::new(value.map(|v| v as i16)));
+        }
         Ok(Nullable::new(self.nest.view().device_centi("backplate_temperature")))
     }
 
-    fn min_measured_value(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
-        Ok(Nullable::some(-1000))
+    fn min_measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
+        Ok(Nullable::new((ctx.attr().endpoint_id == BACKPLATE).then_some(-1000)))
     }
 
-    fn max_measured_value(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
-        Ok(Nullable::some(6000))
+    fn max_measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
+        Ok(Nullable::new((ctx.attr().endpoint_id == BACKPLATE).then_some(6000)))
     }
 }
 
@@ -301,20 +365,21 @@ impl power_source::ClusterHandler for Battery {
     /// Percent, in halves.
     fn bat_percent_remaining(&self, _ctx: impl ReadContext) -> Result<Nullable<u8>, Error> {
         let volts = self.nest.view().device_number("battery_level");
-        Ok(Nullable::new(volts.map(|v| crate::power::percent(v) * 2)))
+        Ok(Nullable::new(volts.map(|v| crate::system::power::percent(v) * 2)))
     }
 
     fn bat_charge_level(&self, _ctx: impl ReadContext) -> Result<power_source::BatChargeLevelEnum, Error> {
         Ok(match self.nest.view().device_number("battery_level") {
-            Some(v) if v < crate::power::EMPTY => power_source::BatChargeLevelEnum::Critical,
-            Some(v) if v < crate::power::LOW => power_source::BatChargeLevelEnum::Warning,
+            Some(v) if v < crate::system::power::EMPTY => power_source::BatChargeLevelEnum::Critical,
+            Some(v) if v < crate::system::power::LOW => power_source::BatChargeLevelEnum::Warning,
             _ => power_source::BatChargeLevelEnum::OK,
         })
     }
 
     /// Charging while outside power is on, until full.
     fn bat_charge_state(&self, _ctx: impl ReadContext) -> Result<power_source::BatChargeStateEnum, Error> {
-        let full = self.nest.view().device_number("battery_level").is_some_and(|v| crate::power::percent(v) == 100);
+        let full =
+            self.nest.view().device_number("battery_level").is_some_and(|v| crate::system::power::percent(v) == 100);
         Ok(match self.nest.bridge.power.external() {
             Some(true) if full => power_source::BatChargeStateEnum::IsAtFullCharge,
             Some(true) => power_source::BatChargeStateEnum::IsCharging,
@@ -708,19 +773,17 @@ impl mode_select::ClusterHandler for ExternalTemperature {
     }
 }
 
-/// Which sensor regulates, as a choice of two: Home Assistant names a Boolean
-/// State only as a door, a leak or rain, and a choice shows these words. The
-/// unit decides, so choosing the other one is refused.
+/// The regulating source (endpoint 7) and the temperature sensor selector (endpoint 9).
 pub struct TemperatureSource {
     pub dataver: Dataver,
     pub nest: Arc<Nest>,
 }
 
-const TEMPERATURE_SOURCES: [&str; 2] = ["backplate", "external"];
+const TEMPERATURE_SOURCES: [&str; 3] = ["backplate", "external", "sensor"];
 
 impl TemperatureSource {
-    fn mode(&self) -> u8 {
-        u8::from(self.nest.temperature_source() == Some(TEMPERATURE_SOURCES[1]))
+    fn source_mode(&self) -> u8 {
+        TEMPERATURE_SOURCES.iter().position(|s| Some(*s) == self.nest.temperature_source()).unwrap_or(0) as u8
     }
 }
 
@@ -730,8 +793,8 @@ impl mode_select::ClusterHandler for TemperatureSource {
 
     dataver!();
 
-    fn description<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set("Temperature source")
+    fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
+        builder.set(if ctx.attr().endpoint_id == PAIRED_SENSOR { "Temperature sensor" } else { "Temperature source" })
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -740,7 +803,7 @@ impl mode_select::ClusterHandler for TemperatureSource {
 
     fn supported_modes<P: TLVBuilderParent>(
         &self,
-        _ctx: impl ReadContext,
+        ctx: impl ReadContext,
         builder: ArrayAttributeRead<
             mode_select::ModeOptionStructArrayBuilder<P>,
             mode_select::ModeOptionStructBuilder<P>,
@@ -751,31 +814,52 @@ impl mode_select::ClusterHandler for TemperatureSource {
                 $b.label($label)?.mode($mode as u8)?.semantic_tags()?.end()?.end()
             };
         }
+        let options: Vec<(u8, String)> = if ctx.attr().endpoint_id == PAIRED_SENSOR {
+            self.nest.bridge.paired_menu().choices.iter().map(|c| (c.mode, c.display())).collect()
+        } else {
+            TEMPERATURE_SOURCES.iter().enumerate().map(|(i, label)| (i as u8, (*label).into())).collect()
+        };
         match builder {
             ArrayAttributeRead::ReadAll(mut array) => {
-                for (mode, label) in TEMPERATURE_SOURCES.iter().enumerate() {
-                    array = option!(array.push()?, mode, label)?;
+                for (mode, label) in &options {
+                    array = option!(array.push()?, *mode, label)?;
                 }
                 array.end()
             }
-            ArrayAttributeRead::ReadOne(i, item) => match TEMPERATURE_SOURCES.get(usize::from(i)) {
-                Some(label) => option!(item, i, label),
+            ArrayAttributeRead::ReadOne(i, item) => match options.get(usize::from(i)) {
+                Some((mode, label)) => option!(item, *mode, label),
                 None => Err(ErrorCode::ConstraintError.into()),
             },
             ArrayAttributeRead::ReadNone(array) => array.end(),
         }
     }
 
-    fn current_mode(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
-        Ok(self.mode())
+    fn current_mode(&self, ctx: impl ReadContext) -> Result<u8, Error> {
+        if ctx.attr().endpoint_id == PAIRED_SENSOR {
+            let menu = self.nest.bridge.paired_menu();
+            return menu
+                .choices
+                .iter()
+                .find(|c| Some(&c.id) == menu.selected.as_ref())
+                .map(|c| c.mode)
+                .ok_or(ErrorCode::InvalidInState.into());
+        }
+        Ok(self.source_mode())
     }
 
     fn handle_change_to_mode(
         &self,
-        _ctx: impl InvokeContext,
+        ctx: impl InvokeContext,
         request: mode_select::ChangeToModeRequest<'_>,
     ) -> Result<(), Error> {
-        if request.new_mode()? == self.mode() {
+        let mode = request.new_mode()?;
+        let endpoint = ctx.cmd().endpoint_id;
+        if endpoint == PAIRED_SENSOR {
+            let menu = self.nest.bridge.paired_menu();
+            let choice = menu.choices.iter().find(|c| c.mode == mode).ok_or(ErrorCode::ConstraintError)?;
+            return self.nest.apply("paired_sensor", &choice.id).map_err(failed);
+        }
+        if mode == self.source_mode() {
             Ok(())
         } else {
             Err(ErrorCode::InvalidAction.into())
@@ -796,20 +880,51 @@ pub struct FanSchedule {
 struct ScheduleSetting {
     name: &'static str,
     command: &'static str,
+    first_mode: u8,
     choices: Vec<(String, String)>,
 }
 
 impl FanSchedule {
-    fn setting(endpoint: u16) -> Result<ScheduleSetting, Error> {
+    fn setting(&self, endpoint: u16) -> Result<ScheduleSetting, Error> {
         let hours = |name, command| ScheduleSetting {
             name,
             command,
+            first_mode: 0,
             choices: (0..24).map(|h| (format!("{h:02}:00"), h.to_string())).collect(),
         };
         match endpoint {
+            DHW_TARGET | LIVE_SUPPLY_LIMIT => {
+                let (name, command, low, high) = if endpoint == DHW_TARGET {
+                    let (low, high) = self
+                        .nest
+                        .bridge
+                        .opentherm
+                        .snapshot()
+                        .hot_water_limits(&self.nest.view().dev)
+                        .ok_or(ErrorCode::InvalidInState)?;
+                    ("DHW Target Temperature", "opentherm_hot_water_target", low, high)
+                } else {
+                    let (_, low, high) =
+                        self.nest.bridge.opentherm.snapshot().live_supply.ok_or(ErrorCode::InvalidInState)?;
+                    ("Maximum supply temperature", "opentherm_live_supply_limit", low as i32, high as i32)
+                };
+                Ok(ScheduleSetting {
+                    name,
+                    command,
+                    first_mode: low as u8,
+                    choices: (low..=high).map(|c| (format!("{c} °C"), c.to_string())).collect(),
+                })
+            }
+            RADIANT_DURATION => Ok(ScheduleSetting {
+                name: "True Radiant Max Duration",
+                command: "true_radiant_max_duration",
+                first_mode: 0,
+                choices: (0..=5).map(|h| (format!("{h} h"), h.to_string())).collect(),
+            }),
             FAN_SCHEDULE => Ok(ScheduleSetting {
                 name: "Fan schedule run time",
                 command: "fan_schedule_minutes",
+                first_mode: 0,
                 choices: bridge::FAN_SCHEDULE_MINUTES.iter().map(|m| (format!("{m} min/h"), m.to_string())).collect(),
             }),
             e if e == FAN_SCHEDULE + 1 => Ok(hours("Fan schedule start", "fan_schedule_start")),
@@ -822,6 +937,34 @@ impl FanSchedule {
         let view = self.nest.view();
         let hour = |field: &str| view.device_number(field).map_or(0, |s| (s / 3600.0) as u8 % 24);
         match endpoint {
+            LIVE_SUPPLY_LIMIT => self
+                .nest
+                .bridge
+                .opentherm
+                .snapshot()
+                .live_supply
+                .map(|s| s.0 as u8)
+                .ok_or(ErrorCode::InvalidInState.into()),
+            DHW_TARGET => {
+                let (low, high) = self
+                    .nest
+                    .bridge
+                    .opentherm
+                    .snapshot()
+                    .hot_water_limits(&view.dev)
+                    .ok_or(ErrorCode::InvalidInState)?;
+                let target = view.device_number("hot_water_temperature").ok_or(ErrorCode::InvalidInState)?;
+                if target.fract() != 0.0 || !(f64::from(low)..=f64::from(high)).contains(&target) {
+                    return Err(ErrorCode::InvalidInState.into());
+                }
+                Ok(target as u8)
+            }
+            RADIANT_DURATION => {
+                if !self.nest.bridge.opentherm.snapshot().true_radiant(&view.dev) {
+                    return Err(ErrorCode::InvalidInState.into());
+                }
+                bridge::radiant_hours(&view.dev).ok_or(ErrorCode::InvalidInState.into())
+            }
             FAN_SCHEDULE => {
                 let minutes = view.device_number("fan_duty_cycle").map_or(60.0, |s| s / 60.0);
                 Ok(bridge::FAN_SCHEDULE_MINUTES
@@ -844,7 +987,7 @@ impl mode_select::ClusterHandler for FanSchedule {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(Self::setting(ctx.attr().endpoint_id)?.name)
+        builder.set(self.setting(ctx.attr().endpoint_id)?.name)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -859,7 +1002,9 @@ impl mode_select::ClusterHandler for FanSchedule {
             mode_select::ModeOptionStructBuilder<P>,
         >,
     ) -> Result<P, Error> {
-        let choices = Self::setting(ctx.attr().endpoint_id)?.choices;
+        let setting = self.setting(ctx.attr().endpoint_id)?;
+        let first = setting.first_mode;
+        let choices = setting.choices;
         macro_rules! option {
             ($b:expr, $mode:expr, $label:expr) => {
                 $b.label($label)?.mode($mode as u8)?.semantic_tags()?.end()?.end()
@@ -868,12 +1013,12 @@ impl mode_select::ClusterHandler for FanSchedule {
         match builder {
             ArrayAttributeRead::ReadAll(mut array) => {
                 for (mode, (label, _)) in choices.iter().enumerate() {
-                    array = option!(array.push()?, mode, label)?;
+                    array = option!(array.push()?, first + mode as u8, label)?;
                 }
                 array.end()
             }
             ArrayAttributeRead::ReadOne(i, item) => match choices.get(usize::from(i)) {
-                Some((label, _)) => option!(item, i, label),
+                Some((label, _)) => option!(item, first + i as u8, label),
                 None => Err(ErrorCode::ConstraintError.into()),
             },
             ArrayAttributeRead::ReadNone(array) => array.end(),
@@ -889,8 +1034,11 @@ impl mode_select::ClusterHandler for FanSchedule {
         ctx: impl InvokeContext,
         request: mode_select::ChangeToModeRequest<'_>,
     ) -> Result<(), Error> {
-        let setting = Self::setting(ctx.cmd().endpoint_id)?;
-        let (_, arg) = setting.choices.get(usize::from(request.new_mode()?)).ok_or(ErrorCode::ConstraintError)?;
+        let setting = self.setting(ctx.cmd().endpoint_id)?;
+        let (_, arg) = setting
+            .choices
+            .get(usize::from(request.new_mode()?.checked_sub(setting.first_mode).ok_or(ErrorCode::ConstraintError)?))
+            .ok_or(ErrorCode::ConstraintError)?;
         self.nest.apply(setting.command, arg).map_err(failed)
     }
 }
@@ -928,11 +1076,11 @@ impl Screen {
             SCREEN_TIMEOUT => {
                 let label = |s: i64| if s < 60 { format!("{s} s") } else { format!("{} min", s / 60) };
                 let presets = SCREEN_SECONDS.iter().map(|s| (label(*s), *s)).collect();
-                let seconds = crate::screen::seconds(&self.nest.view().dev);
+                let seconds = crate::nlclient::screen::seconds(&self.nest.view().dev);
                 Ok(ScreenSetting::presets("Screen timeout", "screen_timeout", presets, Some(seconds)))
             }
             SCREEN_BRIGHTNESS => {
-                let presets = crate::brightness::PERCENTS.step_by(10).map(|p| (format!("{p}%"), p)).collect();
+                let presets = crate::nlclient::brightness::PERCENTS.step_by(10).map(|p| (format!("{p}%"), p)).collect();
                 Ok(ScreenSetting::presets("Screen brightness", "screen_brightness", presets, self.nest.brightness().0))
             }
             THEME => {
@@ -1015,6 +1163,253 @@ impl mode_select::ClusterHandler for Screen {
     }
 }
 
+/// Which of a heat pump's settings the unit has: the compressor lockout with
+/// a heat pump, Heat Pump Balance and the aux heat lockout with aux heat too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeatPump {
+    pub compressor: bool,
+    pub aux: bool,
+}
+
+impl HeatPump {
+    pub fn of(nest: &Nest) -> Self {
+        let view = nest.view();
+        let compressor = view.device_flag("has_heat_pump");
+        HeatPump { compressor, aux: compressor && view.device_flag("has_aux_heat") }
+    }
+
+    /// Its endpoints, ascending.
+    pub fn endpoints(self) -> Vec<u16> {
+        let mut out = Vec::new();
+        if self.aux {
+            out.extend([HEAT_PUMP_BALANCE, AUX_LOCKOUT]);
+        }
+        if self.compressor {
+            out.push(COMPRESSOR_LOCKOUT);
+        }
+        out
+    }
+}
+
+/// A lockout's choices, whole °C: none first, then its range.
+const AUX_LOCKOUT_DEGREES: std::ops::RangeInclusive<i16> = -17..=32;
+const COMPRESSOR_LOCKOUT_DEGREES: std::ops::RangeInclusive<i16> = -31..=0;
+const BALANCE_LABELS: [&str; 4] = ["Off", "Max comfort", "Balanced", "Max savings"];
+
+/// Heat Pump Balance and the two outdoor lockouts as choices. A lockout's
+/// first choice turns it off (the unit's Equipment screen's "always"); the
+/// others set its temperature and turn it on. The unit's own temperature
+/// reads as the nearest choice.
+pub struct HeatPumpSettings {
+    pub dataver: Dataver,
+    pub nest: Arc<Nest>,
+}
+
+/// One of them: its name, its choices' labels, and the one current.
+struct HeatPumpSetting {
+    name: &'static str,
+    labels: Vec<String>,
+    current: usize,
+}
+
+impl HeatPumpSettings {
+    fn lockout(endpoint: u16) -> Option<(&'static str, std::ops::RangeInclusive<i16>)> {
+        match endpoint {
+            AUX_LOCKOUT => Some(("heat_pump_aux_threshold", AUX_LOCKOUT_DEGREES)),
+            COMPRESSOR_LOCKOUT => Some(("heat_pump_comp_threshold", COMPRESSOR_LOCKOUT_DEGREES)),
+            _ => None,
+        }
+    }
+
+    fn setting(&self, endpoint: u16) -> Result<HeatPumpSetting, Error> {
+        let view = self.nest.view();
+        if endpoint == HEAT_PUMP_BALANCE {
+            let level = view.state_str("heatpump_savings");
+            let current = crate::thermostat::commands::HEAT_PUMP_BALANCE.iter().position(|l| *l == level).unwrap_or(0);
+            let labels = BALANCE_LABELS.iter().map(|l| l.to_string()).collect();
+            return Ok(HeatPumpSetting { name: "Heat Pump Balance", labels, current });
+        }
+        let (key, degrees) = Self::lockout(endpoint).ok_or(ErrorCode::NotFound)?;
+        let name = if endpoint == AUX_LOCKOUT { "Aux heat lockout" } else { "Compressor lockout" };
+        let mut labels = vec!["No lockout".to_string()];
+        labels.extend(degrees.clone().map(|c| format!("{c} °C")));
+        let current = if view.state_flag(&format!("{key}_enabled")) {
+            let celsius = view.shown_centi(key).map_or(0.0, |c| f64::from(c) / 100.0);
+            let nearest = (celsius.round() as i16).clamp(*degrees.start(), *degrees.end());
+            usize::try_from(nearest - degrees.start()).unwrap_or(0) + 1
+        } else {
+            0
+        };
+        Ok(HeatPumpSetting { name, labels, current })
+    }
+
+    fn set(&self, endpoint: u16, mode: u8) -> Result<(), Error> {
+        let mode = usize::from(mode);
+        if endpoint == HEAT_PUMP_BALANCE {
+            let level = crate::thermostat::commands::HEAT_PUMP_BALANCE.get(mode).ok_or(ErrorCode::ConstraintError)?;
+            return self.nest.apply("heatpump_savings", level).map_err(failed);
+        }
+        let (key, degrees) = Self::lockout(endpoint).ok_or(ErrorCode::NotFound)?;
+        let enabled = format!("{key}_enabled");
+        if mode == 0 {
+            return self.nest.apply(&enabled, "OFF").map_err(failed);
+        }
+        let celsius = degrees.clone().nth(mode - 1).ok_or(ErrorCode::ConstraintError)?;
+        self.nest.apply(key, &celsius.to_string()).map_err(failed)?;
+        self.nest.apply(&enabled, "ON").map_err(failed)
+    }
+}
+
+impl mode_select::ClusterHandler for HeatPumpSettings {
+    const CLUSTER: Cluster<'static> =
+        mode_select::FULL_CLUSTER.with_attrs(with!(required)).with_cmds(with!(mode_select::CommandId::ChangeToMode));
+
+    dataver!();
+
+    fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
+        builder.set(self.setting(ctx.attr().endpoint_id)?.name)
+    }
+
+    fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
+        Ok(Nullable::none())
+    }
+
+    fn supported_modes<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        builder: ArrayAttributeRead<
+            mode_select::ModeOptionStructArrayBuilder<P>,
+            mode_select::ModeOptionStructBuilder<P>,
+        >,
+    ) -> Result<P, Error> {
+        let labels = self.setting(ctx.attr().endpoint_id)?.labels;
+        macro_rules! option {
+            ($b:expr, $mode:expr, $label:expr) => {
+                $b.label($label)?.mode($mode as u8)?.semantic_tags()?.end()?.end()
+            };
+        }
+        match builder {
+            ArrayAttributeRead::ReadAll(mut array) => {
+                for (mode, label) in labels.iter().enumerate() {
+                    array = option!(array.push()?, mode, label)?;
+                }
+                array.end()
+            }
+            ArrayAttributeRead::ReadOne(i, item) => match labels.get(usize::from(i)) {
+                Some(label) => option!(item, i, label),
+                None => Err(ErrorCode::ConstraintError.into()),
+            },
+            ArrayAttributeRead::ReadNone(array) => array.end(),
+        }
+    }
+
+    fn current_mode(&self, ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(self.setting(ctx.attr().endpoint_id)?.current as u8)
+    }
+
+    fn handle_change_to_mode(
+        &self,
+        ctx: impl InvokeContext,
+        request: mode_select::ChangeToModeRequest<'_>,
+    ) -> Result<(), Error> {
+        self.set(ctx.cmd().endpoint_id, request.new_mode()?)
+    }
+}
+
+/// The temperature lock's range as choices, whole °C within the setpoints'.
+/// The unit's own temperature reads as the nearest choice.
+pub struct LockRange {
+    pub dataver: Dataver,
+    pub nest: Arc<Nest>,
+}
+
+/// Its choices' temperatures, °C.
+fn lock_degrees() -> std::ops::RangeInclusive<i16> {
+    let (low, high) = crate::thermostat::commands::LOCK;
+    (low.ceil() as i16)..=(high.floor() as i16)
+}
+
+impl LockRange {
+    fn command(endpoint: u16) -> Result<(&'static str, &'static str, &'static str), Error> {
+        match endpoint {
+            LOCK_LOW => Ok(("temperature_lock_low", "temperature_lock_low", "Temperature lock low")),
+            LOCK_HIGH => Ok(("temperature_lock_high", "temperature_lock_high", "Temperature lock high")),
+            _ => Err(ErrorCode::NotFound.into()),
+        }
+    }
+
+    fn current(&self, endpoint: u16) -> Result<u8, Error> {
+        let (_, state, _) = Self::command(endpoint)?;
+        let degrees = lock_degrees();
+        let celsius = self.nest.view().shown_centi(state).map_or(f64::from(*degrees.start()), |c| f64::from(c) / 100.0);
+        let nearest = (celsius.round() as i16).clamp(*degrees.start(), *degrees.end());
+        Ok(u8::try_from(nearest - degrees.start()).unwrap_or(0))
+    }
+
+    fn set(&self, endpoint: u16, mode: u8) -> Result<(), Error> {
+        let (command, _, _) = Self::command(endpoint)?;
+        let celsius = lock_degrees().nth(usize::from(mode)).ok_or(ErrorCode::ConstraintError)?;
+        self.nest.apply(command, &celsius.to_string()).map_err(failed)
+    }
+}
+
+impl mode_select::ClusterHandler for LockRange {
+    const CLUSTER: Cluster<'static> =
+        mode_select::FULL_CLUSTER.with_attrs(with!(required)).with_cmds(with!(mode_select::CommandId::ChangeToMode));
+
+    dataver!();
+
+    fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
+        builder.set(Self::command(ctx.attr().endpoint_id)?.2)
+    }
+
+    fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
+        Ok(Nullable::none())
+    }
+
+    fn supported_modes<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        builder: ArrayAttributeRead<
+            mode_select::ModeOptionStructArrayBuilder<P>,
+            mode_select::ModeOptionStructBuilder<P>,
+        >,
+    ) -> Result<P, Error> {
+        Self::command(ctx.attr().endpoint_id)?;
+        let labels: Vec<String> = lock_degrees().map(|c| format!("{c} °C")).collect();
+        macro_rules! option {
+            ($b:expr, $mode:expr, $label:expr) => {
+                $b.label($label)?.mode($mode as u8)?.semantic_tags()?.end()?.end()
+            };
+        }
+        match builder {
+            ArrayAttributeRead::ReadAll(mut array) => {
+                for (mode, label) in labels.iter().enumerate() {
+                    array = option!(array.push()?, mode, label)?;
+                }
+                array.end()
+            }
+            ArrayAttributeRead::ReadOne(i, item) => match labels.get(usize::from(i)) {
+                Some(label) => option!(item, i, label),
+                None => Err(ErrorCode::ConstraintError.into()),
+            },
+            ArrayAttributeRead::ReadNone(array) => array.end(),
+        }
+    }
+
+    fn current_mode(&self, ctx: impl ReadContext) -> Result<u8, Error> {
+        self.current(ctx.attr().endpoint_id)
+    }
+
+    fn handle_change_to_mode(
+        &self,
+        ctx: impl InvokeContext,
+        request: mode_select::ChangeToModeRequest<'_>,
+    ) -> Result<(), Error> {
+        self.set(ctx.cmd().endpoint_id, request.new_mode()?)
+    }
+}
+
 /// The unit's on/off settings, a switch each.
 pub struct Switches {
     pub dataver: Dataver,
@@ -1049,7 +1444,11 @@ impl on_off::ClusterHandler for Switches {
     dataver!();
 
     fn on_off(&self, ctx: impl ReadContext) -> Result<bool, Error> {
-        Ok(self.is_on(self.key(ctx.attr().endpoint_id)?))
+        let endpoint = ctx.attr().endpoint_id;
+        if endpoint == TRUE_RADIANT && !self.nest.bridge.opentherm.snapshot().true_radiant(&self.nest.view().dev) {
+            return Err(ErrorCode::InvalidInState.into());
+        }
+        Ok(self.is_on(self.key(endpoint)?))
     }
 
     fn handle_on(&self, ctx: impl InvokeContext) -> Result<(), Error> {
@@ -1105,8 +1504,8 @@ mod external_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cloud::json::Fields;
     use crate::fields;
-    use crate::json::Fields;
     use crate::matter::tests::{ctx, field, nest};
     use fan_control::ClusterHandler as _;
     use fixed_label::ClusterHandler as _;
@@ -1126,6 +1525,67 @@ mod tests {
     }
 
     #[test]
+    fn radiant_and_dhw_require_a_live_opentherm_heat_link() {
+        use super::super::water_heater::HotWater;
+        use crate::nlclient::eventlog::Reader;
+        use rs_matter::dm::clusters::decl::thermostat::ClusterHandler as _;
+        let unit = nest(
+            fields! {
+                "heater_delivery" => "radiator", "radiant_control_enabled" => false,
+                "max_nighttime_preconditioning_seconds" => 3600,
+                "has_hot_water_temperature" => true, "hot_water_temperature" => 50
+            },
+            fields! {"can_heat" => true},
+        );
+        let watch = &unit.bridge.opentherm;
+        let ids = || crate::matter::Shape::of(&unit).endpoints(false, false);
+        assert!(!ids().contains(&TRUE_RADIANT));
+        assert!(unit.apply("radiant_control_enabled", "ON").is_err());
+        let now = chrono::Utc::now();
+        let at = now.format("%Y-%m-%dT%H:%M:%S");
+        let schema = serde_json::json!({"fields": [
+            {"name":"OpenThermCapable","type":"boolean"}, {"name":"DomesticHotWaterCapable","type":"integer"},
+            {"name":"DomesticHotWaterTankless","type":"integer"}, {"name":"DomesticHotWaterMinSetpoint","type":"decimal"},
+            {"name":"DomesticHotWaterMaxSetpoint","type":"decimal"}]});
+        watch.line(&format!("{at} %RemoteModulatingBoilerInfo {schema}"));
+        watch.line(&format!("{at} RemoteModulatingBoilerInfo true 1 1 28 72"));
+        watch.line(&format!(r#"{at} %RemoteModulatingBoilerDiag {{"fields":[{{"name":"Timestamp","type":"integer"}},{{"name":"SourceOn","type":"integer"}}]}}"#));
+        watch.line(&format!("{at} RemoteModulatingBoilerDiag {} 1", now.timestamp()));
+        watch.tick(now.timestamp());
+        for ep in [TRUE_RADIANT, RADIANT_DURATION, DHW_TARGET] {
+            assert!(ids().contains(&ep), "{ep}");
+        }
+        let settings = FanSchedule { dataver: Dataver::new(0), nest: unit.clone() };
+        let target = settings.setting(DHW_TARGET).unwrap();
+        assert_eq!((target.first_mode, target.choices.len()), (28, 45));
+        assert_eq!(settings.mode(DHW_TARGET).unwrap(), 50);
+        let heater = HotWater::new(Dataver::new(0), unit.clone());
+        assert_eq!(heater.abs_min_heat_setpoint_limit(ctx(8)).unwrap(), 2800);
+        assert_eq!(heater.abs_max_heat_setpoint_limit(ctx(8)).unwrap(), 7200);
+        assert_eq!(heater.min_heat_setpoint_limit(ctx(8)).unwrap(), 2800);
+        assert_eq!(heater.max_heat_setpoint_limit(ctx(8)).unwrap(), 7200);
+        unit.apply("radiant_control_enabled", "ON").unwrap();
+        unit.apply("true_radiant_max_duration", "4").unwrap();
+        unit.apply("opentherm_hot_water_target", "51").unwrap();
+        assert_eq!(settings.mode(RADIANT_DURATION).unwrap(), 4);
+        assert_eq!(settings.mode(DHW_TARGET).unwrap(), 51);
+        watch.line(&format!("{at} RemoteModulatingBoilerInfo true 1 1 null null"));
+        watch.tick(now.timestamp());
+        let target = settings.setting(DHW_TARGET).unwrap();
+        assert_eq!((target.first_mode, target.choices.len()), (40, 26));
+        assert_eq!(heater.abs_min_heat_setpoint_limit(ctx(8)).unwrap(), 4000);
+        assert_eq!(heater.abs_max_heat_setpoint_limit(ctx(8)).unwrap(), 6500);
+        watch.tick(now.timestamp() + 901);
+        for (command, arg) in [
+            ("radiant_control_enabled", "OFF"),
+            ("true_radiant_max_duration", "1"),
+            ("opentherm_hot_water_target", "50"),
+        ] {
+            assert!(unit.apply(command, arg).is_err());
+        }
+    }
+
+    #[test]
     fn the_screen_timeout_and_brightness_are_presets_else_custom() {
         let unit = nest(crate::fields! {}, crate::fields! {"can_heat" => true});
         let screen = Screen { dataver: Dataver::new(0), nest: unit.clone() };
@@ -1134,7 +1594,7 @@ mod tests {
         assert_eq!(labels, ["10 s", "15 s", "30 s", "45 s", "1 min", "2 min", "5 min", "10 min", "Custom"]);
         assert_eq!(timeout.current, 2, "nlclient's own 30 s");
         screen.set(SCREEN_TIMEOUT, 6).unwrap();
-        assert_eq!(field(&unit, "device", crate::screen::TIMEOUT), Value::from(300));
+        assert_eq!(field(&unit, "device", crate::nlclient::screen::TIMEOUT), Value::from(300));
         assert_eq!(screen.setting(SCREEN_TIMEOUT).unwrap().current, 6);
         assert_eq!(code(screen.set(SCREEN_TIMEOUT, 8)), ErrorCode::InvalidInState);
         unit.apply("screen_timeout", "95").unwrap();
@@ -1146,18 +1606,59 @@ mod tests {
         assert_eq!(brightness.choices.len(), 12);
         assert_eq!((brightness.choices[3].0.as_str(), brightness.current), ("30%", 11), "unset reads Custom");
         screen.set(SCREEN_BRIGHTNESS, 3).unwrap();
-        assert_eq!(field(&unit, "device", crate::brightness::PERCENT), Value::from(30));
+        assert_eq!(field(&unit, "device", crate::nlclient::brightness::PERCENT), Value::from(30));
         assert_eq!(screen.setting(SCREEN_BRIGHTNESS).unwrap().current, 3);
         assert_eq!(code(screen.set(THEME, 0)), ErrorCode::NotFound, "no themes without -themes");
     }
 
     #[test]
+    fn heat_pump_lockouts_and_balance_are_choices() {
+        let dev = fields! {"has_heat_pump" => true, "has_aux_heat" => true, "has_emer_heat" => true,
+        "heat_pump_aux_threshold" => 2.77779, "heat_pump_aux_threshold_enabled" => true,
+        "heat_pump_comp_threshold" => -31.5, "heat_pump_comp_threshold_enabled" => false,
+        "heatpump_savings" => "balanced"};
+        let unit = nest(dev, fields! {"can_heat" => true});
+        assert_eq!(HeatPump::of(&unit).endpoints(), [HEAT_PUMP_BALANCE, AUX_LOCKOUT, COMPRESSOR_LOCKOUT]);
+        assert_eq!(switches(&unit).last().map(|s| (s.endpoint, s.key)), Some((EMERGENCY_HEAT, "emer_heat_enable")));
+        let hp = HeatPumpSettings { dataver: Dataver::new(0), nest: unit.clone() };
+
+        let balance = hp.setting(HEAT_PUMP_BALANCE).unwrap();
+        assert_eq!((balance.labels.len(), balance.current), (4, 2));
+        let aux = hp.setting(AUX_LOCKOUT).unwrap();
+        assert_eq!((aux.labels[0].as_str(), aux.labels[1].as_str(), aux.labels.len()), ("No lockout", "-17 °C", 51));
+        assert_eq!(aux.labels[aux.current], "3 °C", "the unit's 37 °F, nearest");
+        let compressor = hp.setting(COMPRESSOR_LOCKOUT).unwrap();
+        assert_eq!((compressor.labels[1].as_str(), compressor.labels.len(), compressor.current), ("-31 °C", 33, 0));
+
+        // A temperature turns its lockout on, and Balance off with the aux one.
+        hp.set(AUX_LOCKOUT, 22).unwrap();
+        assert_eq!(field(&unit, "device", "heat_pump_aux_threshold").as_f64(), Some(4.0));
+        assert_eq!(field(&unit, "device", "heatpump_savings"), Value::from("off"));
+        hp.set(COMPRESSOR_LOCKOUT, 32).unwrap();
+        assert_eq!(field(&unit, "device", "heat_pump_comp_threshold").as_f64(), Some(0.0));
+        assert_eq!(field(&unit, "device", "heat_pump_comp_threshold_enabled"), Value::from(true));
+        assert_eq!(hp.setting(COMPRESSOR_LOCKOUT).unwrap().current, 32);
+        hp.set(AUX_LOCKOUT, 0).unwrap();
+        assert_eq!(field(&unit, "device", "heat_pump_aux_threshold_enabled"), Value::from(false));
+        assert_eq!(hp.setting(AUX_LOCKOUT).unwrap().current, 0);
+        hp.set(HEAT_PUMP_BALANCE, 3).unwrap();
+        assert_eq!(field(&unit, "device", "heatpump_savings"), Value::from("max-savings"));
+        assert_eq!(code(hp.set(COMPRESSOR_LOCKOUT, 33)), ErrorCode::ConstraintError);
+        assert_eq!(code(hp.set(HEAT_PUMP_BALANCE, 4)), ErrorCode::ConstraintError);
+
+        // A heat pump without aux heat has the compressor's lockout alone.
+        let unit = nest(fields! {"has_heat_pump" => true}, fields! {"can_heat" => true});
+        assert_eq!(HeatPump::of(&unit).endpoints(), [COMPRESSOR_LOCKOUT]);
+        assert_eq!(HeatPump::of(&nest(fields! {}, fields! {})).endpoints(), Vec::<u16>::new());
+    }
+
+    #[test]
     fn the_theme_is_a_choice_of_the_themes_offered() {
         let unit = nest(crate::fields! {}, crate::fields! {"can_heat" => true});
-        let themes = Arc::new(crate::theme::Catalog::default());
+        let themes = Arc::new(crate::nlclient::theme::Catalog::default());
         unit.bridge.attach_themes(themes.clone());
         let offered = vec![("stock".to_string(), "Nest".to_string()), ("lcd".to_string(), "LCD".to_string())];
-        crate::theme::tests::set(&themes, offered, "lcd");
+        crate::nlclient::theme::tests::set(&themes, offered, "lcd");
         let screen = Screen { dataver: Dataver::new(0), nest: unit };
         let theme = screen.setting(THEME).unwrap();
         assert_eq!(
@@ -1180,12 +1681,12 @@ mod tests {
         let switches = Switches { dataver: Dataver::new(0), all: switches(&unit), nest: unit.clone() };
         assert!(switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap(), "an unset preference is automatic");
         switches.set(SCREEN_BRIGHTNESS_AUTO, Some(false)).unwrap();
-        assert_eq!(field(&unit, "device", crate::brightness::AUTO), Value::Bool(false));
+        assert_eq!(field(&unit, "device", crate::nlclient::brightness::AUTO), Value::Bool(false));
         assert!(!switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap());
         switches.set(SCREEN_BRIGHTNESS_AUTO, Some(true)).unwrap();
-        assert_eq!(field(&unit, "device", crate::brightness::AUTO), Value::Bool(true));
+        assert_eq!(field(&unit, "device", crate::nlclient::brightness::AUTO), Value::Bool(true));
         assert!(switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap());
-        unit.bridge.brightness.set_shown(Some(crate::brightness::Shown::Percent(70)));
+        unit.bridge.brightness.set_shown(Some(crate::nlclient::brightness::Shown::Percent(70)));
         assert!(!switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap(), "the unit's own choice wins");
         switches.set(SCREEN_ALWAYS_ON, None).unwrap();
         assert!(switches.on_off(ctx(SCREEN_ALWAYS_ON)).unwrap());
@@ -1276,6 +1777,22 @@ mod tests {
         assert!(!s.on_off(ctx(15)).unwrap());
         s.handle_on(ctx(14)).unwrap();
         assert_eq!(field(&unit, "device", "filter_reminder_enabled"), Value::Bool(true));
+    }
+
+    #[test]
+    fn the_motion_switch_reads_off_and_reports_motion_when_turned_on() {
+        use std::sync::atomic::Ordering;
+        let unit = nest(fields! {}, fields! {});
+        assert!(switches(&unit).iter().all(|s| s.key != "motion"), "no backplate UART");
+        let (motion, sent) = crate::thermostat::motion::counting();
+        let _ = unit.bridge.motion.set(motion);
+        let s = Switches { dataver: Dataver::new(0), nest: unit.clone(), all: switches(&unit) };
+        assert_eq!(s.all.last(), Some(&Switch { endpoint: MOTION, key: "motion", name: "Motion" }));
+        s.handle_off(ctx(MOTION)).unwrap();
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
+        s.handle_on(ctx(MOTION)).unwrap();
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        assert!(!s.on_off(ctx(MOTION)).unwrap());
     }
 
     #[test]
@@ -1465,10 +1982,35 @@ mod tests {
         assert_eq!(display.temperature_display_mode(ctx(1)).unwrap(), Fahrenheit);
         display.set_temperature_display_mode(ctx(1), Celsius).unwrap();
         assert_eq!(display.temperature_display_mode(ctx(1)).unwrap(), Celsius);
-        assert_eq!(
-            code(display.set_keypad_lockout(ctx(1), ui_config::KeypadLockoutEnum::Lockout1)),
-            ErrorCode::UnsupportedAccess
-        );
+    }
+
+    #[test]
+    fn the_keypad_lockout_is_the_temperature_lock_and_its_range_is_choices() {
+        use ui_config::KeypadLockoutEnum::{Lockout1, Lockout3, NoLockout};
+        let unit =
+            nest(fields! {"temperature_lock_low_temp" => 20, "temperature_lock_high_temp" => 22.22223}, fields! {});
+        let display = Display { dataver: Dataver::new(0), nest: unit.clone() };
+        assert_eq!(display.keypad_lockout(ctx(1)).unwrap(), NoLockout);
+        // Locking takes a PIN set first.
+        assert_eq!(code(display.set_keypad_lockout(ctx(1), Lockout1)), ErrorCode::ConstraintError);
+        unit.apply("temperature_lock_pin", "4321").unwrap();
+        display.set_keypad_lockout(ctx(1), Lockout3).unwrap();
+        assert_eq!(field(&unit, "device", "temperature_lock"), Value::from(true));
+        assert_eq!(display.keypad_lockout(ctx(1)).unwrap(), Lockout1);
+        display.set_keypad_lockout(ctx(1), NoLockout).unwrap();
+        assert_eq!(field(&unit, "device", "temperature_lock"), Value::from(false));
+
+        let range = LockRange { dataver: Dataver::new(0), nest: unit.clone() };
+        // Whole °C from 5 to 35; the unit's own 22.2 °C reads as 22.
+        assert_eq!((lock_degrees().count(), *lock_degrees().start()), (31, 5));
+        assert_eq!((range.current(LOCK_LOW).unwrap(), range.current(LOCK_HIGH).unwrap()), (15, 17));
+        range.set(LOCK_HIGH, 19).unwrap();
+        assert_eq!(field(&unit, "device", "temperature_lock_high_temp").as_f64(), Some(24.0));
+        assert_eq!(code(range.set(LOCK_LOW, 20)), ErrorCode::ConstraintError, "above the high");
+        range.set(LOCK_LOW, 19).unwrap();
+        assert_eq!(field(&unit, "device", "temperature_lock_low_temp").as_f64(), Some(24.0));
+        assert_eq!(code(range.set(LOCK_HIGH, 31)), ErrorCode::ConstraintError);
+        assert_eq!(code(range.set(LOCK_HIGH - 2, 1)), ErrorCode::NotFound);
     }
 
     #[test]
@@ -1656,6 +2198,67 @@ mod tests {
         change(0).unwrap();
         assert_eq!(code(change(1)), ErrorCode::InvalidAction);
         assert_eq!(source.current_mode(ctx(7)).unwrap(), 0);
+    }
+
+    #[test]
+    fn paired_sensor_modes_survive_roster_edits_and_follow_native_choices() {
+        use crate::sensor::paired::offer;
+        let unit = nest(fields! {}, fields! {});
+        let bridge = &unit.bridge;
+        let source = TemperatureSource { dataver: Dataver::new(0), nest: unit.clone() };
+        let descriptor = || super::super::Shape::of(&unit).endpoints(false, false).contains(&PAIRED_SENSOR);
+        let mode = || source.current_mode(ctx(PAIRED_SENSOR)).unwrap();
+        let change = |mode| {
+            source.handle_change_to_mode(
+                ctx(PAIRED_SENSOR),
+                mode_select::ChangeToModeRequest::new(TLVElement::new(&[0x15, 0x24, 0x00, mode, 0x18])),
+            )
+        };
+        let a = ("18B4300000000001", "Office");
+        let b = ("18B4300000000002", "Bedroom");
+        let c = ("18B4300000000003", "Hall");
+        assert!(!descriptor());
+        offer(bridge, &[a, b]);
+        assert!(descriptor());
+        assert_eq!(mode(), 0);
+        let native = "kryptonite.18B430000000000F";
+        bridge.store.merge(&format!("rcs_settings.{}", bridge.serial), &fields! {
+            "associated_rcs_sensors" => [format!("kryptonite.{}", a.0), format!("kryptonite.{}", b.0), native.into()],
+            "active_rcs_sensors" => [native],
+        }, 0, 0, true);
+        assert_eq!(source.current_mode(ctx(PAIRED_SENSOR)).unwrap_err().code(), ErrorCode::InvalidInState);
+        change(2).unwrap();
+        assert_eq!(bridge.paired_menu().selected.as_deref(), Some(b.0));
+        offer(bridge, &[c, b]);
+        assert_eq!(mode(), 2);
+        assert_eq!(code(change(1)), ErrorCode::ConstraintError);
+        bridge.store.merge(
+            &format!("rcs_settings.{}", bridge.serial),
+            &fields! {"active_rcs_sensors"=>[format!("kryptonite.{}", c.0)]},
+            0,
+            0,
+            true,
+        );
+        assert_eq!(mode(), 3);
+        offer(bridge, &[c]);
+        assert!(descriptor());
+        change(0).unwrap();
+        assert_eq!(bridge.paired_menu().selected.as_deref(), Some("backplate"));
+        offer(bridge, &[]);
+        assert!(descriptor());
+        assert_eq!(mode(), 0);
+        change(0).unwrap();
+        assert!(change(3).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        crate::thermostat::bridge::tests::external_sensor(bridge, dir.path());
+        assert!(descriptor());
+        change(255).unwrap();
+        assert_eq!(mode(), 255);
+        offer(bridge, &[b]);
+        change(2).unwrap();
+        assert_eq!(mode(), 2);
+        change(0).unwrap();
+        assert_eq!(mode(), 0);
     }
 
     #[test]

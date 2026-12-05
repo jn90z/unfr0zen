@@ -201,3 +201,157 @@ test("configure reports the battery's charge and reads the power source again", 
   assert.ok(done.includes("report genPowerCfg batteryPercentageRemaining"));
   assert.ok(done.includes("read genBasic powerSource"));
 });
+
+test("motion writes true to the weather cluster's motion attribute with Nest's code", async () => {
+  const writes = [];
+  const thermostat = { write: async (...args) => writes.push(args) };
+  await writer("motion").convertSet(null, "motion", "detected", { device: { getEndpoint: () => thermostat } });
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], 0xfc00);
+  assert.deepEqual(Object.keys(writes[0][1]), ["6"]);
+  assert.equal(writes[0][1][6].type, 0x10);
+  assert.equal(writes[0][1][6].value, 1);
+  assert.equal(writes[0][2].manufacturerCode, 0x10d6);
+});
+
+test("heat pump lockouts and balance write their endpoints and read back", async () => {
+  const written = [];
+  const meta = {
+    device: { getEndpoint: (id) => ({ write: async (cluster, values) => written.push([id, cluster, { ...values }]) }) },
+  };
+  const set = writer("heat_pump_balance");
+  assert.equal(
+    (await set.convertSet(null, "aux_heat_lockout_temperature", "4.5", meta)).state.aux_heat_lockout_temperature,
+    4.5,
+  );
+  await set.convertSet(null, "compressor_lockout_temperature", -10, meta);
+  assert.equal(
+    (await set.convertSet(null, "heat_pump_balance", "max_savings", meta)).state.heat_pump_balance,
+    "max_savings",
+  );
+  assert.deepEqual(written, [
+    [48, "genAnalogOutput", { presentValue: 4.5 }],
+    [49, "genAnalogOutput", { presentValue: -10 }],
+    [50, "genAnalogOutput", { presentValue: 3 }],
+  ]);
+  await assert.rejects(set.convertSet(null, "heat_pump_balance", "Balanced", meta));
+  await assert.rejects(set.convertSet(null, "aux_heat_lockout_temperature", "warm", meta));
+  assert.equal(written.length, 3);
+
+  const message = (id, value) => ({ endpoint: { ID: id }, data: { presentValue: value } });
+  const converter = definition.fromZigbee.find(
+    (c) => c?.cluster === "genAnalogOutput" && c.convert(null, message(50, 2))?.heat_pump_balance !== undefined,
+  );
+  assert.equal(converter.convert(null, message(50, 2)).heat_pump_balance, "balanced");
+  assert.equal(converter.convert(null, message(48, 2.7799999)).aux_heat_lockout_temperature, 2.78);
+  assert.equal(converter.convert(null, message(49, -31.5)).compressor_lockout_temperature, -31.5);
+  assert.equal(converter.convert(null, message(3, 15)), undefined);
+});
+
+test("Home Assistant's climate shows emergency heating as heat and never offers it", () => {
+  const payload = {
+    mode_command_topic: "zigbee2mqtt/nest/set/system_mode",
+    modes: ["off", "heat", "cool", "auto", "emergency_heating"],
+    preset_modes: ["none", "eco"],
+  };
+  definition.meta.overrideHaDiscoveryPayload(payload);
+  assert.deepEqual([...payload.modes], ["off", "heat", "cool", "heat_cool"]);
+  assert.match(payload.mode_state_template, /'emergency_heating': 'heat'/);
+  assert.match(payload.temperature_state_template, /'emergency_heating'/);
+});
+
+test("the temperature lock writes its keypad lockout, range and PIN and reads them back", async () => {
+  const written = [];
+  const meta = {
+    device: {
+      getEndpoint: (id) => ({
+        write: async (cluster, values, options) => written.push([id, cluster, { ...values }, options]),
+      }),
+    },
+  };
+  assert.equal(
+    (await writer("temperature_lock").convertSet(null, "temperature_lock", "on", meta)).state.temperature_lock,
+    "ON",
+  );
+  await writer("temperature_lock").convertSet(null, "temperature_lock", "OFF", meta);
+  await assert.rejects(writer("temperature_lock").convertSet(null, "temperature_lock", "locked", meta));
+  const range = writer("temperature_lock_low");
+  assert.equal((await range.convertSet(null, "temperature_lock_low", "19.5", meta)).state.temperature_lock_low, 19.5);
+  await range.convertSet(null, "temperature_lock_high", 23, meta);
+  await assert.rejects(range.convertSet(null, "temperature_lock_high", "warm", meta));
+  // Both bounds in one message, the high first past the unit's; the unit's half degrees.
+  const both = {
+    message: { temperature_lock_low: 25.2, temperature_lock_high: 27 },
+    state: { temperature_lock_high: 23 },
+  };
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify((await range.convertSet(null, "temperature_lock_low", 25.2, { ...meta, ...both })).state),
+    ),
+    { temperature_lock_low: 25, temperature_lock_high: 27 },
+  );
+  const pin = writer("temperature_lock_pin");
+  // The PIN is never kept in the state.
+  assert.equal(await pin.convertSet(null, "temperature_lock_pin", "0421", meta), undefined);
+  await assert.rejects(pin.convertSet(null, "temperature_lock_pin", "421", meta));
+  await assert.rejects(pin.convertSet(null, "temperature_lock_pin", "04a1", meta));
+  // Through JSON: the PIN's value object comes from the converter's own context.
+  assert.deepEqual(JSON.parse(JSON.stringify(written)), [
+    [1, "hvacUserInterfaceCfg", { keypadLockout: 1 }, null],
+    [1, "hvacUserInterfaceCfg", { keypadLockout: 0 }, null],
+    [54, "genAnalogOutput", { presentValue: 19.5 }, null],
+    [55, "genAnalogOutput", { presentValue: 23 }, null],
+    [55, "genAnalogOutput", { presentValue: 27 }, null],
+    [54, "genAnalogOutput", { presentValue: 25 }, null],
+    [1, 0xfc02, { 0: { value: "0421", type: 0x42 } }, { manufacturerCode: 0x10d6 }],
+  ]);
+
+  const text = { command_topic: "zigbee2mqtt/nest/set/temperature_lock_pin", name: "Temperature lock PIN" };
+  definition.meta.overrideHaDiscoveryPayload(text);
+  assert.deepEqual([text.state_topic, text.value_template, text.mode], ["zigbee2mqtt/nest", "{{ '' }}", "password"]);
+
+  const lockout = definition.fromZigbee.find(
+    (c) => c?.cluster === "hvacUserInterfaceCfg" && c.convert(null, { data: { keypadLockout: 1 } }),
+  );
+  assert.equal(lockout.convert(null, { data: { keypadLockout: 1 } }).temperature_lock, "ON");
+  assert.equal(lockout.convert(null, { data: { keypadLockout: 0 } }).temperature_lock, "OFF");
+  const message = (id, value) => ({ endpoint: { ID: id }, data: { presentValue: value } });
+  const ranges = definition.fromZigbee.find(
+    (c) => c?.cluster === "genAnalogOutput" && c.convert(null, message(54, 20))?.temperature_lock_low !== undefined,
+  );
+  assert.equal(ranges.convert(null, message(55, 22.2222)).temperature_lock_high, 22.22);
+  assert.equal(ranges.convert(null, message(48, 5)), undefined);
+});
+
+test("paired sensor reports combine split lists and track selection by serial", async () => {
+  const converter = definition.fromZigbee.find((c) => c?.cluster === String(0xfc03));
+  const entity = endpoint();
+  const device = { getEndpoint: (id) => (id === 56 ? entity : undefined) };
+  let updates = 0;
+  const meta = { device, deviceExposesChanged: () => updates++ };
+  const report = (data) => converter.convert(null, { device, data }, null, null, meta).paired_sensor;
+  const a = "18B4300000000001";
+  const b = "18B4300000000002";
+  const first = `Bedroom [${a}]`;
+  const second = `Bedroom [${b}]`;
+  assert.equal(report({ 0: b, 1: first }), null);
+  assert.equal(report({ 2: second }), second);
+  assert.equal(report({ 2: second }), second);
+  assert.equal(updates, 2);
+  assert.equal(report({ 0: a }), first);
+  assert.equal(report({ 0: "backplate", 7: "Backplate" }), "Backplate");
+  assert.equal(report({ 0: b, 2: "", 7: "", 1: `External thermometer [${b}]` }), `External thermometer [${b}]`);
+  assert.equal(report({ 1: "", 2: "" }), null);
+  const binary = { device, endpoint: { ID: 28 }, data: { presentValue: false } };
+  const legacy = definition.fromZigbee.find(
+    (c) => c?.cluster === "genBinaryInput" && c.convert(null, binary)?.temperature_source === "backplate",
+  );
+  for (const source of ["sensor", "external", "backplate"]) {
+    assert.equal(converter.convert(null, { device, data: { 8: source } }, null, null, meta).temperature_source, source);
+    assert.equal(legacy.convert(null, binary), undefined);
+  }
+  await writer("paired_sensor").convertSet(null, "paired_sensor", b, meta);
+  assert.equal(entity.writes[0][0], 0xfc03);
+  assert.equal(entity.writes[0][1][0].value, b);
+  assert.equal(entity.writes[0][1][0].type, 0x42);
+});

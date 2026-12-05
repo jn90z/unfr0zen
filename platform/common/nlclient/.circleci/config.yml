@@ -24,6 +24,8 @@ jobs:
             /tmp/custom-flow-test
             clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/rcs_screen_test.c -o /tmp/rcs-screen-test
             /tmp/rcs-screen-test
+            clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/opentherm_worker_test.c -o /tmp/opentherm-worker-test
+            /tmp/opentherm-worker-test
 
   # The private corpus follows reference-images/main independently of this
   # repository, so this check runs even when its build inputs are cached.
@@ -80,8 +82,9 @@ jobs:
           command: |
             export NLCLIENT_FIRMWARE_DIR="$PWD/.work/reference-images/nlclient-goldens/firmware" NLCLIENT_REQUIRE_FIRMWARE=1
             export NLCLIENT_REFERENCE_LLD="$(rustc --print target-libdir)/../bin/gcc-ld/ld.lld"
-            cargo test --release --locked -p unfr0zen-core --lib nlclient::
-            cargo test --release --locked -p unfr0zen-core --test nlclient_firmware --test legacy_nlclient --test j49_dark_theme
+            cargo test --release --locked -p unfr0zen-core --lib -- nlclient:: setup::tests::a_radio_nestlocal_holds
+            cargo test --release --locked -p unfr0zen-core --test nlclient_firmware --test legacy_nlclient --test j49_dark_theme \
+              --test heat_link
       - cargo-registry-store
       - cargo-target-store:
           cache: apply-reference

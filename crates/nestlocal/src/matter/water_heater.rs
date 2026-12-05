@@ -5,10 +5,11 @@
 //! - Thermostat (heating, MSCH): SystemMode Heat while hot water follows
 //!   its schedule, Off while it is off (MQTT's hot_water_schedule). The
 //!   schedule is Schedules' one built-in schedule, handle "hotwater": each
-//!   on period of hotwater.rs is a transition to Heat at its start and one
+//!   on period of thermostat/hotwater.rs is a transition to Heat at its start and one
 //!   to Off at its end (on the next day for a period past midnight), with
 //!   no setpoints. The hot water temperature and its setpoint read what the
-//!   unit has, on a unit that reports them; neither is written.
+//!   unit reports. A compatible tankless OpenTherm boiler accepts a target
+//!   within its domestic hot water limits, using 40–65 °C for missing bounds.
 //! - Water Heater Management: the boiler heats it (HeaterTypes); HeatDemand
 //!   while hot water is on; Boost for a duration up to MQTT's longest
 //!   (hot_water_boost), BoostState while one runs, CancelBoost; BoostStarted
@@ -36,7 +37,7 @@ use rs_matter::with;
 
 use super::schedules::{self as msch, day_bit, Pending, Schedules, Transition, SCHEDULES};
 use super::{failed, Nest};
-use crate::hotwater::{self, Period};
+use crate::thermostat::hotwater::{self, Period};
 
 /// The endpoint the water heater is on.
 pub const WATER_HEATER: u16 = 8;
@@ -44,7 +45,7 @@ pub const DEV_TYPE_WATER_HEATER: DeviceType = DeviceType { dtype: 0x050F, drev: 
 
 /// The schedule's handle.
 const SCHEDULE: &[u8] = b"hotwater";
-/// The hot water setpoint's limits, as the Thermostat cluster advertises them.
+/// The hot water setpoint's limits when no live OpenTherm range is available.
 const MIN: i16 = 3000;
 const MAX: i16 = 7000;
 /// The setpoint shown on a unit that reports none.
@@ -86,7 +87,7 @@ impl HotWater {
         Self::from_bucket(&bucket)
     }
 
-    fn from_bucket(bucket: &crate::json::Fields) -> Vec<Pending> {
+    fn from_bucket(bucket: &crate::cloud::json::Fields) -> Vec<Pending> {
         let transition = |day: usize, minutes: u16, mode| Transition {
             days: day_bit(day),
             minutes,
@@ -200,7 +201,7 @@ impl HotWater {
             .store
             .update(&original.key, 0, 0, false, |objects, o| {
                 let dev = objects.get(&format!("device.{}", self.nest.bridge.serial));
-                if !crate::json::truthy(dev.and_then(|d| d.value.get("has_hot_water_control"))) {
+                if !crate::cloud::json::truthy(dev.and_then(|d| d.value.get("has_hot_water_control"))) {
                     return Err("no hot water control".into());
                 }
                 if o.revision != original.revision {
@@ -299,24 +300,41 @@ impl thermostat::ClusterHandler for HotWater {
 
     fn occupied_heating_setpoint(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
         let view = self.nest.view();
+        if self.nest.bridge.opentherm.snapshot().hot_water_limits(&view.dev).is_some() {
+            if let Some(target) = view.device_centi("hot_water_temperature") {
+                return Ok(target);
+            }
+        }
         let reported = view.device_flag("has_hot_water_temperature").then(|| view.device_centi("dhw_setpoint"));
         Ok(reported.flatten().map_or(SETPOINT, |s| s.clamp(MIN, MAX)))
     }
 
-    fn abs_min_heat_setpoint_limit(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
-        Ok(MIN)
+    fn abs_min_heat_setpoint_limit(&self, ctx: impl ReadContext) -> Result<i16, Error> {
+        self.min_heat_setpoint_limit(ctx)
     }
 
-    fn abs_max_heat_setpoint_limit(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
-        Ok(MAX)
+    fn abs_max_heat_setpoint_limit(&self, ctx: impl ReadContext) -> Result<i16, Error> {
+        self.max_heat_setpoint_limit(ctx)
     }
 
     fn min_heat_setpoint_limit(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
-        Ok(MIN)
+        Ok(self
+            .nest
+            .bridge
+            .opentherm
+            .snapshot()
+            .hot_water_limits(&self.nest.view().dev)
+            .map_or(MIN, |limits| (limits.0 * 100) as i16))
     }
 
     fn max_heat_setpoint_limit(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
-        Ok(MAX)
+        Ok(self
+            .nest
+            .bridge
+            .opentherm
+            .snapshot()
+            .hot_water_limits(&self.nest.view().dev)
+            .map_or(MAX, |limits| (limits.1 * 100) as i16))
     }
 
     fn control_sequence_of_operation(&self, _ctx: impl ReadContext) -> Result<ControlSequenceOfOperationEnum, Error> {
@@ -335,9 +353,14 @@ impl thermostat::ClusterHandler for HotWater {
         }
     }
 
-    // The unit takes no hot water setpoint.
-    fn set_occupied_heating_setpoint(&self, _ctx: impl WriteContext, _value: i16) -> Result<(), Error> {
-        Err(ErrorCode::UnsupportedAccess.into())
+    fn set_occupied_heating_setpoint(&self, _ctx: impl WriteContext, value: i16) -> Result<(), Error> {
+        if self.nest.bridge.opentherm.snapshot().hot_water_limits(&self.nest.view().dev).is_none() {
+            return Err(ErrorCode::UnsupportedAccess.into());
+        }
+        if value % 100 != 0 {
+            return Err(ErrorCode::ConstraintError.into());
+        }
+        set(&self.nest, "opentherm_hot_water_target", &(value / 100).to_string())
     }
 
     fn set_control_sequence_of_operation(
@@ -549,7 +572,7 @@ impl management::ClusterHandler for Management {
         // fill (an emergency boost is the one it has).
         let info = request.boost_info()?;
         let seconds = info.duration()?;
-        let longest = crate::bridge::HOT_WATER_BOOST_MAX_MINUTES;
+        let longest = crate::thermostat::bridge::HOT_WATER_BOOST_MAX_MINUTES;
         let minutes = seconds / 60;
         let unsupported = info.one_shot()? == Some(true)
             || info.temporary_setpoint()?.is_some()
@@ -572,7 +595,7 @@ impl management::ClusterHandler for Management {
 /// call only records it.
 pub fn report_boost(emitter: impl EventEmitter, nest: &Nest, was: &mut Option<bool>) -> Result<(), Error> {
     let dev = nest.view().dev;
-    let running = crate::bridge::hot_water_boost(&dev).is_some();
+    let running = crate::thermostat::bridge::hot_water_boost(&dev).is_some();
     let before = was.replace(running);
     match (before, running) {
         (Some(false), true) => {
@@ -681,7 +704,7 @@ mod tests {
     const TUESDAY: u8 = 0x04;
     const SUNDAY: u8 = 0x01;
 
-    fn unit(dev: crate::json::Fields) -> Arc<Nest> {
+    fn unit(dev: crate::cloud::json::Fields) -> Arc<Nest> {
         let nest = nest(dev, fields! {"can_heat" => true});
         let interval = |sd: i64, st: i64, ed: i64, et: i64| json!({"start_day": sd, "start_time": st, "end_day": ed, "end_time": et});
         // Monday 06:00-08:00, Sunday 23:00-01:00 (Monday).
@@ -907,21 +930,8 @@ mod tests {
     #[test]
     fn the_water_heater_comes_with_hot_water_control() {
         let ids = |hot_water| {
-            let switches =
-                crate::matter::extras::switches(&unit(fields! {"has_hot_water_control" => true, "has_fan" => true}));
-            super::super::node_for_network(
-                true,
-                super::super::Equipment::Both,
-                hot_water,
-                &switches,
-                false,
-                false,
-                true,
-            )
-            .endpoints
-            .iter()
-            .map(|e| e.id)
-            .collect::<Vec<_>>()
+            super::super::Shape::of(&unit(fields! {"has_hot_water_control" => hot_water, "has_fan" => true}))
+                .endpoints(false, true)
         };
         assert!(!ids(false).contains(&WATER_HEATER));
         assert!(ids(true).contains(&WATER_HEATER));

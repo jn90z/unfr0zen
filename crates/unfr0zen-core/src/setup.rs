@@ -648,6 +648,202 @@ fn fetch(
 pub trait ScreenBuilder: Fn(&[u8], &[crate::nlclient::menu::Section]) -> Result<Vec<u8>> {}
 impl<F: Fn(&[u8], &[crate::nlclient::menu::Section]) -> Result<Vec<u8>>> ScreenBuilder for F {}
 
+/// Screen files and patch calculated before a memory-constrained unit loads its installation files.
+pub struct PreparedScreen {
+    tree: Tree,
+    originals: Originals,
+    screen: Option<(String, u32, String)>,
+    patch: Option<crate::nlclient::Patch>,
+}
+
+/// Whether the setup makes nlclient skip its Heat Link wiring errors
+/// (nlclient::heat_link): a Heat Link model whose radio nestlocal holds for
+/// Zigbee or Thread never reaches its Heat Link, and they (H71 on) would stop it.
+pub fn silences_heat_link(target: Device, settings: &crate::bundle::Settings) -> bool {
+    matches!(target, Device::J49 | Device::Diamond3 | Device::Onyx) && (settings.zigbee || settings.thread)
+}
+
+/// Reads the installed screen and its backup and prepares the journal, bindings and artwork.
+pub fn prepare_screen(
+    volume: &mut impl Volume,
+    target: Device,
+    settings: &crate::bundle::Settings,
+    temperature_screen: &[u8],
+    build_screen: &dyn ScreenBuilder,
+) -> Result<PreparedScreen> {
+    let (mut tree, mut originals) = (Tree::new(), Originals::new());
+    // nlclient's journal carries its internet check URL too, so undo and
+    // upgrades take it back with the screen.
+    // The settings menu shows an entry for each feature on.
+    let sections: Vec<_> = [
+        (settings.zigbee, crate::nlclient::menu::Section::Zigbee),
+        (settings.matter.is_some(), crate::nlclient::menu::Section::Matter),
+        (settings.theme, crate::nlclient::menu::Section::Themes),
+        (settings.doom, crate::nlclient::menu::Section::Doom),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, section)| section)
+    .collect();
+    let external_temperature = matches!(target, Device::Diamond | Device::J49) && settings.external_temperature;
+    let dark_theme = matches!(target, Device::Diamond | Device::J49) && settings.dark_theme;
+    let heat_link = silences_heat_link(target, settings);
+    let block_cloud = settings.block_cloud;
+    let build_screen = &|source: &[u8]| -> Result<Vec<u8>> {
+        let journal = build_screen(source, &sections)?;
+        if !block_cloud && !external_temperature && !dark_theme && !heat_link {
+            return Ok(journal);
+        }
+        let mut output = crate::nlclient::Patch::parse(&journal)?.apply(source, false)?;
+        if external_temperature {
+            crate::nlclient::external_temperature::patch(source, &mut output, temperature_screen)?;
+        }
+        if dark_theme {
+            crate::nlclient::dark_theme::patch(source, &mut output)?;
+        }
+        if heat_link {
+            crate::nlclient::heat_link::patch(source, &mut output)?;
+        }
+        if block_cloud {
+            patch_check_url(&mut output, crate::nlclient::BINARY, true)?;
+        }
+        crate::nlclient::Patch::journal(source, &output)
+    };
+    let screen = volume.inspect(crate::nlclient::BINARY)?;
+    if settings.theme && screen.is_none() {
+        return device("customizable home screen themes need nlclient");
+    }
+    if external_temperature && screen.is_none() {
+        return device("the external temperature requires nlclient");
+    }
+    if dark_theme && screen.is_none() {
+        return device("the dark theme requires nlclient");
+    }
+    // The stock nlclient's backup, and where an older setup left it: the gen
+    // 3's moves from the root volume to scratch (migrate_backups).
+    let original_to =
+        if volume.scratch() { scratch::name(crate::nlclient::ORIGINAL) } else { crate::nlclient::ORIGINAL };
+    fetch(volume, &mut tree, &mut originals, &[crate::nlclient::ORIGINAL, original_to], false, false)?;
+    let original_at =
+        if originals.get(original_to).is_some_and(Option::is_some) { original_to } else { crate::nlclient::ORIGINAL };
+    let mut screen_patch = None;
+    if let Some((owner, mode, sha)) = &screen {
+        if !owner.starts_with("0:") || mode & 0o111 == 0 {
+            return device("nlclient must be a root-owned executable");
+        }
+        let (_, _, mut source) = volume
+            .read(crate::nlclient::BINARY)?
+            .ok_or_else(|| crate::Error::Device("nlclient disappeared during inspection".into()))?;
+        if sha256_hex(&source) != *sha {
+            return device("nlclient changed during inspection");
+        }
+        fetch(volume, &mut tree, &mut originals, &[crate::nlclient::JOURNAL], false, true)?;
+        let mut previous =
+            tree.get(crate::nlclient::JOURNAL).map(|(data, _)| crate::nlclient::Patch::parse(data)).transpose()?;
+        // nlclient replaced but its journal never written: the original backup
+        // is the source, if it builds to exactly the executable on the unit.
+        let mut rebuilt = None;
+        if previous.as_ref().is_none_or(|p| p.output_sha != *sha && p.stock_sha != *sha) {
+            if let Some((_, _, backup_sha)) = originals
+                .get(original_at)
+                .and_then(Option::as_ref)
+                .filter(|(_, _, backup_sha)| {
+                    backup_sha != sha && previous.as_ref().is_none_or(|p| p.stock_sha == *backup_sha)
+                })
+                .cloned()
+            {
+                let (_, _, original) = volume.read(original_at)?.ok_or_else(|| {
+                    crate::Error::Device("nlclient original backup disappeared during inspection".into())
+                })?;
+                if sha256_hex(&original) != backup_sha {
+                    return device("nlclient original backup changed during inspection");
+                }
+                let journal = if original.starts_with(b"\x7fELF") { build_screen(&original).ok() } else { None };
+                if journal
+                    .as_deref()
+                    .and_then(|j| crate::nlclient::Patch::parse(j).ok())
+                    .is_some_and(|p| p.output_sha == *sha)
+                {
+                    log::warn!("nlclient has no undo journal for it; rebuilding it from the original backup");
+                    (source, previous, rebuilt) = (original, None, journal);
+                }
+            }
+        }
+        if let Some(previous) = &previous {
+            if previous.output_sha == *sha {
+                source = previous.apply_owned(source, true)?;
+            } else if previous.stock_sha != *sha {
+                return device("nlclient undo journal does not match the executable");
+            }
+        }
+        if external_temperature && !source.starts_with(b"\x7fELF") {
+            return device("the external temperature requires an ARM ELF nlclient");
+        }
+        if dark_theme && !source.starts_with(b"\x7fELF") {
+            return device("the dark theme requires an ARM ELF nlclient");
+        }
+        if source.starts_with(b"\x7fELF") {
+            // Preserve the stock executable once, including on devices set up
+            // by older versions where only the undo journal was retained.
+            if let Some((_, _, backup_sha)) = originals.get(original_at).and_then(Option::as_ref) {
+                if *backup_sha != sha256_hex(&source) {
+                    return device("nlclient original backup does not match this firmware; leaving it untouched");
+                }
+            }
+            let journal = match rebuilt {
+                Some(journal) => journal,
+                None => build_screen(&source)?,
+            };
+            // The theme preload's bindings, for this stock nlclient; none
+            // without themes. After the screen's build, which keeps a stock
+            // nlclient that no review covers for the bug report.
+            fetch(volume, &mut tree, &mut originals, &[crate::nlclient::theme::BINDINGS], false, false)?;
+            if settings.theme {
+                tree.insert(
+                    crate::nlclient::theme::BINDINGS.into(),
+                    (crate::nlclient::theme::bindings(&source)?, 0o644),
+                );
+            } else {
+                tree.remove(crate::nlclient::theme::BINDINGS);
+            }
+            let current = crate::nlclient::Patch::parse(&journal)?;
+            let patch = if let Some(previous) = previous.filter(|p| p.output_sha == *sha) {
+                crate::nlclient::Patch::upgrade(&previous, current)?
+            } else {
+                current
+            };
+            fetch(volume, &mut tree, &mut originals, &[crate::nlclient::ICON], false, false)?;
+            let glyphs = crate::nlclient::glyphs(target);
+            for (glyph, _) in &glyphs {
+                fetch(volume, &mut tree, &mut originals, &[glyph], false, false)?;
+            }
+            fetch(volume, &mut tree, &mut originals, &[crate::nlclient::VERSION], false, false)?;
+            tree.insert(crate::nlclient::JOURNAL.into(), (journal, 0o600));
+            tree.insert(crate::nlclient::ICON.into(), (crate::nlclient::ICON_BYTES.to_vec(), 0o644));
+            for (glyph, bytes) in glyphs {
+                tree.insert(glyph.into(), (bytes.to_vec(), 0o644));
+            }
+            tree.insert(
+                crate::nlclient::VERSION.into(),
+                (format!("unfr0zen {}\n", settings.version).into_bytes(), 0o644),
+            );
+            if originals.get(original_at).is_some_and(Option::is_none) {
+                tree.insert(original_to.into(), (source, 0o600));
+            }
+            screen_patch = Some(patch);
+        } else {
+            if settings.theme {
+                return device("customizable home screen themes need an ARM ELF nlclient");
+            }
+            tree.remove(crate::nlclient::JOURNAL);
+            log::warn!("Settings screens skipped: nlclient is not an ELF executable");
+        }
+    } else {
+        log::warn!("Settings screens skipped: nlclient is absent");
+    }
+    Ok(PreparedScreen { tree, originals, screen, patch: screen_patch })
+}
+
 /// Sets up host copies of the device's files in patch_root0.py's order, with
 /// every option it takes, then (unless dry_run) applies the differences on
 /// the unit and verifies them on flash. The host never parses UBIFS.
@@ -677,11 +873,33 @@ pub fn set_up_on_device(
 pub fn set_up_owned(
     volume: &mut impl Volume,
     target: Device,
-    mut options: Options,
+    options: Options,
     nestlocal_binary: Vec<u8>,
     new_pki: &mut dyn FnMut() -> Result<Pki>,
     dry_run: bool,
     build_screen: &dyn ScreenBuilder,
+) -> Result<Vec<Change>> {
+    set_up_with_screen(volume, target, options, nestlocal_binary, new_pki, dry_run, |volume, options| {
+        prepare_screen(
+            volume,
+            target,
+            &crate::bundle::Settings::new(options, None),
+            &options.external_temperature_screen,
+            build_screen,
+        )
+    })
+}
+
+/// Runs setup with a screen prepared from the same unit and settings.
+#[allow(clippy::too_many_arguments)]
+pub fn set_up_with_screen<V: Volume>(
+    volume: &mut V,
+    target: Device,
+    mut options: Options,
+    nestlocal_binary: Vec<u8>,
+    new_pki: &mut dyn FnMut() -> Result<Pki>,
+    dry_run: bool,
+    prepare: impl FnOnce(&mut V, &Options) -> Result<PreparedScreen>,
 ) -> Result<Vec<Change>> {
     let rootfs = rootfs(target)?;
     // unfr0zen's programs and data go on the scratch volume, of every
@@ -712,40 +930,6 @@ pub fn set_up_owned(
     if volume.shell_binary()? != "0 755" {
         return device("the mounted volume has no root-owned mode-755 bin/busybox or bin/toybox");
     }
-    // nlclient's journal carries its internet check URL too, so undo and
-    // upgrades take it back with the screen.
-    // The settings menu shows an entry for each feature on.
-    let sections: Vec<_> = [
-        (options.zigbee, crate::nlclient::menu::Section::Zigbee),
-        (options.matter.is_some(), crate::nlclient::menu::Section::Matter),
-        (options.theme.is_some(), crate::nlclient::menu::Section::Themes),
-        (options.doom.is_some(), crate::nlclient::menu::Section::Doom),
-    ]
-    .into_iter()
-    .filter(|(on, _)| *on)
-    .map(|(_, section)| section)
-    .collect();
-    let external_temperature = matches!(target, Device::Diamond | Device::J49) && options.external_temperature;
-    let dark_theme = matches!(target, Device::Diamond | Device::J49) && options.dark_theme;
-    let (block_cloud, temperature_screen) =
-        (options.block_cloud, std::mem::take(&mut options.external_temperature_screen));
-    let build_screen = &|source: &[u8]| -> Result<Vec<u8>> {
-        let journal = build_screen(source, &sections)?;
-        if !block_cloud && !external_temperature && !dark_theme {
-            return Ok(journal);
-        }
-        let mut output = crate::nlclient::Patch::parse(&journal)?.apply(source, false)?;
-        if external_temperature {
-            crate::nlclient::external_temperature::patch(source, &mut output, &temperature_screen)?;
-        }
-        if dark_theme {
-            crate::nlclient::dark_theme::patch(source, &mut output)?;
-        }
-        if block_cloud {
-            patch_check_url(&mut output, crate::nlclient::BINARY, true)?;
-        }
-        crate::nlclient::Patch::journal(source, &output)
-    };
     let (mut tree, mut originals) = (Tree::new(), Originals::new());
     fetch(volume, &mut tree, &mut originals, rootfs.files, true, true)?;
     let optional = (rootfs.optional_files)(&options);
@@ -774,9 +958,6 @@ pub fn set_up_owned(
     {
         fetch(volume, &mut tree, &mut originals, &nestlocal::STOCK_FILES, true, true)?;
         fetch(volume, &mut tree, &mut originals, &[nestlocal::UNLOCK_BUNDLE], false, true)?;
-        if options.matter.is_some() {
-            fetch(volume, &mut tree, &mut originals, &[nestlocal::BLE_FIRMWARE], false, true)?;
-        }
         fetch(
             volume,
             &mut tree,
@@ -950,141 +1131,13 @@ pub fn set_up_owned(
         directories.push(("root/.ssh".into(), 0o700));
     }
 
-    let screen = volume.inspect(crate::nlclient::BINARY)?;
-    if options.theme.is_some() && screen.is_none() {
-        return device("customizable home screen themes need nlclient");
+    let PreparedScreen { tree: files, originals: inspected, screen, patch: screen_patch } = prepare(volume, &options)?;
+    tree.extend(files);
+    originals.extend(inspected);
+    if screen_patch.is_some() {
+        directories.push(("etc/unfr0zen".into(), 0o755));
     }
-    if matches!(target, Device::Diamond | Device::J49) && options.external_temperature && screen.is_none() {
-        return device("the external temperature requires nlclient");
-    }
-    if matches!(target, Device::Diamond | Device::J49) && options.dark_theme && screen.is_none() {
-        return device("the dark theme requires nlclient");
-    }
-    // The stock nlclient's backup, and where an older setup left it: the gen
-    // 3's moves from the root volume to scratch (migrate_backups).
     let original_to = moved(crate::nlclient::ORIGINAL);
-    fetch(volume, &mut tree, &mut originals, &[crate::nlclient::ORIGINAL, original_to], false, false)?;
-    let original_at =
-        if originals.get(original_to).is_some_and(Option::is_some) { original_to } else { crate::nlclient::ORIGINAL };
-    let mut screen_patch = None;
-    if let Some((owner, mode, sha)) = &screen {
-        if !owner.starts_with("0:") || mode & 0o111 == 0 {
-            return device("nlclient must be a root-owned executable");
-        }
-        let (_, _, mut source) = volume
-            .read(crate::nlclient::BINARY)?
-            .ok_or_else(|| crate::Error::Device("nlclient disappeared during inspection".into()))?;
-        if sha256_hex(&source) != *sha {
-            return device("nlclient changed during inspection");
-        }
-        fetch(volume, &mut tree, &mut originals, &[crate::nlclient::JOURNAL], false, true)?;
-        let mut previous =
-            tree.get(crate::nlclient::JOURNAL).map(|(data, _)| crate::nlclient::Patch::parse(data)).transpose()?;
-        // nlclient replaced but its journal never written: the original backup
-        // is the source, if it builds to exactly the executable on the unit.
-        let mut rebuilt = None;
-        if previous.as_ref().is_none_or(|p| p.output_sha != *sha && p.stock_sha != *sha) {
-            if let Some((_, _, backup_sha)) = originals
-                .get(original_at)
-                .and_then(Option::as_ref)
-                .filter(|(_, _, backup_sha)| {
-                    backup_sha != sha && previous.as_ref().is_none_or(|p| p.stock_sha == *backup_sha)
-                })
-                .cloned()
-            {
-                let (_, _, original) = volume.read(original_at)?.ok_or_else(|| {
-                    crate::Error::Device("nlclient original backup disappeared during inspection".into())
-                })?;
-                if sha256_hex(&original) != backup_sha {
-                    return device("nlclient original backup changed during inspection");
-                }
-                let journal = if original.starts_with(b"\x7fELF") { build_screen(&original).ok() } else { None };
-                if journal
-                    .as_deref()
-                    .and_then(|j| crate::nlclient::Patch::parse(j).ok())
-                    .is_some_and(|p| p.output_sha == *sha)
-                {
-                    log::warn!("nlclient has no undo journal for it; rebuilding it from the original backup");
-                    (source, previous, rebuilt) = (original, None, journal);
-                }
-            }
-        }
-        if let Some(previous) = &previous {
-            if previous.output_sha == *sha {
-                source = previous.apply_owned(source, true)?;
-            } else if previous.stock_sha != *sha {
-                return device("nlclient undo journal does not match the executable");
-            }
-        }
-        if matches!(target, Device::Diamond | Device::J49)
-            && options.external_temperature
-            && !source.starts_with(b"\x7fELF")
-        {
-            return device("the external temperature requires an ARM ELF nlclient");
-        }
-        if matches!(target, Device::Diamond | Device::J49) && options.dark_theme && !source.starts_with(b"\x7fELF") {
-            return device("the dark theme requires an ARM ELF nlclient");
-        }
-        if source.starts_with(b"\x7fELF") {
-            // Preserve the stock executable once, including on devices set up
-            // by older versions where only the undo journal was retained.
-            if let Some((_, _, backup_sha)) = originals.get(original_at).and_then(Option::as_ref) {
-                if *backup_sha != sha256_hex(&source) {
-                    return device("nlclient original backup does not match this firmware; leaving it untouched");
-                }
-            }
-            let journal = match rebuilt {
-                Some(journal) => journal,
-                None => build_screen(&source)?,
-            };
-            // The theme preload's bindings, for this stock nlclient; none
-            // without themes. After the screen's build, which keeps a stock
-            // nlclient that no review covers for the bug report.
-            fetch(volume, &mut tree, &mut originals, &[crate::nlclient::theme::BINDINGS], false, false)?;
-            if options.theme.is_some() {
-                tree.insert(
-                    crate::nlclient::theme::BINDINGS.into(),
-                    (crate::nlclient::theme::bindings(&source)?, 0o644),
-                );
-            } else {
-                tree.remove(crate::nlclient::theme::BINDINGS);
-            }
-            let current = crate::nlclient::Patch::parse(&journal)?;
-            let patch = if let Some(previous) = previous.filter(|p| p.output_sha == *sha) {
-                crate::nlclient::Patch::upgrade(&previous, current)?
-            } else {
-                current
-            };
-            fetch(volume, &mut tree, &mut originals, &[crate::nlclient::ICON], false, false)?;
-            let glyphs = crate::nlclient::glyphs(target);
-            for (glyph, _) in &glyphs {
-                fetch(volume, &mut tree, &mut originals, &[glyph], false, false)?;
-            }
-            fetch(volume, &mut tree, &mut originals, &[crate::nlclient::VERSION], false, false)?;
-            tree.insert(crate::nlclient::JOURNAL.into(), (journal, 0o600));
-            tree.insert(crate::nlclient::ICON.into(), (crate::nlclient::ICON_BYTES.to_vec(), 0o644));
-            for (glyph, bytes) in glyphs {
-                tree.insert(glyph.into(), (bytes.to_vec(), 0o644));
-            }
-            tree.insert(
-                crate::nlclient::VERSION.into(),
-                (format!("unfr0zen {}\n", options.version).into_bytes(), 0o644),
-            );
-            if originals.get(original_at).is_some_and(Option::is_none) {
-                tree.insert(original_to.into(), (source, 0o600));
-            }
-            directories.push(("etc/unfr0zen".into(), 0o755));
-            screen_patch = Some(patch);
-        } else {
-            if options.theme.is_some() {
-                return device("customizable home screen themes need an ARM ELF nlclient");
-            }
-            tree.remove(crate::nlclient::JOURNAL);
-            log::warn!("Settings screens skipped: nlclient is not an ELF executable");
-        }
-    } else {
-        log::warn!("Settings screens skipped: nlclient is absent");
-    }
     patch_connmand(volume, &mut tree, &mut originals, &mut directories, options.block_cloud, on_scratch)?;
     restore_boot_artwork(volume, &mut tree, &mut originals)?;
     // What moved to scratch leaves the root volume; backups are copied first.
@@ -1187,10 +1240,10 @@ pub fn set_up_owned(
             new: Some(screen_patch.as_ref().unwrap().output_sha.clone()),
         });
     }
-    // Match the write order: files, staged nlclient, undo journal; the root
-    // volume's and scratch's apart.
+    // Match the write order: files, staged nlclient, then WRITTEN_LAST; the
+    // root volume's and scratch's apart.
     let (mut sizes, mut scratch_sizes) = (Vec::new(), Vec::new());
-    for write in writes.iter().filter(|write| write.name != crate::nlclient::JOURNAL) {
+    for write in writes.iter().filter(|write| !WRITTEN_LAST.contains(&write.name.as_str())) {
         let name = &write.name;
         let old = if originals.get(name).is_some_and(Option::is_some) { volume.file_size(name)? } else { 0 };
         if scratch::holds(name) { &mut scratch_sizes } else { &mut sizes }.push((write.len, old));
@@ -1199,7 +1252,7 @@ pub fn set_up_owned(
         let patch = screen_patch.as_ref().unwrap();
         sizes.push((patch.stock_len.max(patch.output_len) as u64, patch.stock_len as u64));
     }
-    for write in writes.iter().filter(|write| write.name == crate::nlclient::JOURNAL) {
+    for write in WRITTEN_LAST.iter().flat_map(|last| writes.iter().filter(move |write| write.name == *last)) {
         let old =
             if originals.get(&write.name).is_some_and(Option::is_some) { volume.file_size(&write.name)? } else { 0 };
         sizes.push((write.len, old));
@@ -1226,7 +1279,7 @@ pub fn set_up_owned(
         volume.make_directory(name, *mode)?;
     }
     log::info!("Writing {} files", writes.len());
-    for write in writes.iter_mut().filter(|write| write.name != crate::nlclient::JOURNAL) {
+    for write in writes.iter_mut().filter(|write| !WRITTEN_LAST.contains(&write.name.as_str())) {
         let Write { name, data, sha, owner, mode, .. } = write;
         check_staging_space(volume, name, data.len() as u64)?;
         volume.write(name, data, owner, *mode)?;
@@ -1250,11 +1303,12 @@ pub fn set_up_owned(
         check_staging_space(volume, crate::nlclient::BINARY, patch.stock_len.max(patch.output_len) as u64)?;
         volume.patch_nlclient(patch)?;
     }
-    // Keep the prior undo journal until the binary replacement succeeds.
-    for write in writes.iter_mut().filter(|write| write.name == crate::nlclient::JOURNAL) {
-        check_staging_space(volume, &write.name, write.len)?;
-        volume.write(&write.name, &write.data, &write.owner, write.mode)?;
-        write.data = Vec::new();
+    for last in WRITTEN_LAST {
+        for write in writes.iter_mut().filter(|write| write.name == last) {
+            check_staging_space(volume, &write.name, write.len)?;
+            volume.write(&write.name, &write.data, &write.owner, write.mode)?;
+            write.data = Vec::new();
+        }
     }
     volume.remount(false)?;
     if patch_screen {
@@ -1291,6 +1345,13 @@ pub fn set_up_owned(
     log::info!("Verified {} changes on flash", changes.len());
     Ok(changes)
 }
+
+/// The files a setup writes after all the others, in this order. The undo
+/// journal waits for nlclient's replacement to succeed, keeping the prior one
+/// until then. The version goes last: a run cut short (a 64 MB unit's
+/// out-of-memory panic, a power cut) still names the version before it, so
+/// the unit is offered the update again instead of claiming one it lacks.
+const WRITTEN_LAST: [&str; 2] = [crate::nlclient::JOURNAL, crate::nlclient::VERSION];
 
 /// A file the setup writes. Its bytes are freed once on flash; its SHA-256
 /// stays for the readback.
@@ -2192,7 +2253,7 @@ esac
         let object = std::env::var_os("NLCLIENT_OBJECT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| root.join("build/custom-screen.o"));
-        let (Ok(source), Ok(object)) = (std::fs::read(firmware.join("nlclient-gen2-2019")), std::fs::read(object))
+        let (Ok(source), Ok(object)) = (std::fs::read(firmware.join("nlclient-gen2-5.9.4-5")), std::fs::read(object))
         else {
             assert!(
                 std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(),
@@ -2242,6 +2303,59 @@ esac
             assert_eq!(volume.files[crate::nlclient::BINARY].2, screen);
             assert!(!volume.text(nestlocal::OPTIONS).contains("-external-temperature"));
             assert_eq!(volume.files[scratch::name(crate::nlclient::ORIGINAL)].2, source);
+        }
+    }
+
+    #[test]
+    fn a_radio_nestlocal_holds_silences_heat_link_errors_until_it_is_given_back() {
+        let root = std::path::Path::new(env!("UNFR0ZEN_ROOT"));
+        let firmware = std::env::var_os("NLCLIENT_FIRMWARE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join(".work/firmware"));
+        let object = std::env::var_os("NLCLIENT_OBJECT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("build/custom-screen.o"));
+        let (Ok(source), Ok(object)) = (std::fs::read(firmware.join("nlclient-gen3-6.5-14")), std::fs::read(object))
+        else {
+            assert!(
+                std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(),
+                "strict checks need the gen 3 sample and screen object"
+            );
+            return;
+        };
+        let (_, ret) = crate::nlclient::heat_link::site(&source).unwrap();
+        let pki = nestlocal::generate_pki().unwrap();
+        let mut volume = nestlocal_unit(Some(&pki));
+        volume.files.insert(crate::nlclient::BINARY.into(), ("0:0".into(), 0o755, source.clone()));
+        let run = |volume: &mut FakeVolume, options: &Options| {
+            set_up_on_device(volume, Device::Diamond3, options, b"ARMV7", &mut no_pki, false, &|source, sections| {
+                crate::nlclient::build(source, &object, sections)
+            })
+            .unwrap()
+        };
+        let off = Options { mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }), ..options() };
+        run(&mut volume, &off);
+        let screen = volume.files[crate::nlclient::BINARY].2.clone();
+        // The check's word, which the radio's builds carry on top of their menus.
+        let mut silenced = screen.clone();
+        crate::nlclient::heat_link::patch(&source, &mut silenced).unwrap();
+        let changed: Vec<_> =
+            (0..screen.len() / 4 * 4).step_by(4).filter(|&i| silenced[i..i + 4] != screen[i..i + 4]).collect();
+        let [at] = changed[..] else { panic!("{} words changed", changed.len()) };
+        assert_eq!(silenced[at..at + 4], ret.to_le_bytes());
+        let thread =
+            Overlay { files: vec![("nestlabs/sbin/ot-daemon".into(), 0o755, b"OT".to_vec())], directories: vec![] };
+        let matter = Some(Matter::from_pairing_code(nestlocal::DEFAULT_MATTER_CODE).unwrap());
+        for on in [
+            Options { zigbee: true, ..off.clone() },
+            Options { matter, thread: Some(thread), ..off.clone() },
+            Options { matter, ..off.clone() },
+        ] {
+            run(&mut volume, &on);
+            let word = &volume.files[crate::nlclient::BINARY].2[at..at + 4];
+            assert_eq!(word == ret.to_le_bytes(), on.zigbee || on.thread.is_some());
+            run(&mut volume, &off);
+            assert_eq!(volume.files[crate::nlclient::BINARY].2, screen);
         }
     }
 
@@ -2722,7 +2836,7 @@ esac
         let original = scratch::name(crate::nlclient::ORIGINAL);
         let path = std::env::var_os("NLCLIENT_STOCK")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("UNFR0ZEN_ROOT")).join(".work/firmware/nlclient-gen3-2025"));
+            .unwrap_or_else(|| std::path::Path::new(env!("UNFR0ZEN_ROOT")).join(".work/firmware/nlclient-gen3-6.4-8"));
         let Ok(source) = std::fs::read(&path) else {
             assert!(std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(), "strict checks need the gen 3 sample");
             eprintln!("No private stock sample: {}", path.display());
@@ -2891,6 +3005,43 @@ esac
         volume
     }
 
+    #[test]
+    fn a_prepared_screen_installs_with_the_key_only_ssh_overlay() {
+        let build = FakeBuild::new();
+        let source = build.stock();
+        let journal = build.makes(&[&source[..], b"settings"].concat());
+        let mut volume = FakeVolume::new(Vec::new());
+        volume.files.insert(crate::nlclient::BINARY.into(), ("0:0".into(), 0o755, source));
+        let options = Options {
+            ssh: true,
+            ssh_key_only: true,
+            ssh_public_key: Some(public_key("ssh-ed25519", &[&[1; 32]])),
+            ..options()
+        };
+        let screen =
+            prepare_screen(&mut volume, Device::J49, &crate::bundle::Settings::new(&options, None), &[], &|_, _| {
+                Ok(journal.clone())
+            })
+            .unwrap();
+        assert!(volume.commands.is_empty());
+        volume.files.extend(FakeVolume::new(stock()).files);
+        volume.files.get_mut("etc/inittab").unwrap().2 = b"::sysinit:/etc/init.d/rcS\n".to_vec();
+        let init = "etc/init.d/unfr0zen-ssh";
+        let server = Overlay {
+            directories: vec![],
+            files: vec![(
+                init.into(),
+                0o755,
+                include_bytes!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/j49/ssh.init")).to_vec(),
+            )],
+        };
+        let options = Options { ssh_server: Some(server), ..options };
+        set_up_with_screen(&mut volume, Device::J49, options, Vec::new(), &mut no_pki, false, |_, _| Ok(screen))
+            .unwrap();
+        assert!(volume.text(init).contains(" -s -P \"$PIDFILE\""));
+        assert!(volume.files[crate::nlclient::BINARY].2.ends_with(b"settings"));
+    }
+
     /// The gen E's Wi-Fi init script around its power-on, as 6.3-5 ships it.
     const ONYX_WLAN: &str = "wlan_bcm_power_on() {\n ${ECHO} 1 > ${WL_REG_ON}\n ${SLEEP} 1\n}\n";
 
@@ -3020,6 +3171,20 @@ esac
     }
 
     #[test]
+    fn the_version_is_written_after_every_other_file() {
+        use crate::nlclient::{BINARY, JOURNAL, VERSION};
+        let build = FakeBuild::new();
+        build.makes(&[&build.stock()[..], b"settings screens"].concat());
+        let mut volume = with_nlclient(build.stock());
+        build.set_up(&mut volume, &options(), false).unwrap();
+        let writes: Vec<&str> = volume.commands.iter().filter_map(|c| c.strip_prefix("write ")).collect();
+        let at = |name: &str| writes.iter().position(|w| w.starts_with(&format!("{name} "))).unwrap();
+        assert!(writes.iter().any(|w| w.split(' ').next().unwrap() > VERSION), "a file sorting after it: {writes:?}");
+        assert_eq!(at(VERSION), writes.len() - 1, "{writes:?}");
+        assert!(at(BINARY) < at(JOURNAL) && at(JOURNAL) < at(VERSION), "{writes:?}");
+    }
+
+    #[test]
     fn block_cloud_moves_the_internet_check_to_cloudflare_and_back() {
         use crate::nlclient::{Patch, BINARY, JOURNAL};
         let (google, cloudflare) = CHECK_URLS;
@@ -3097,7 +3262,8 @@ esac
         volume.failing = None;
         volume.commands.clear();
         let changes = build.set_up(&mut volume, &options(), false).unwrap();
-        assert_eq!(names(&changes), BTreeSet::from([JOURNAL]));
+        // The failed run stopped before the version, which follows the journal.
+        assert_eq!(names(&changes), BTreeSet::from([JOURNAL, crate::nlclient::VERSION]));
         assert_eq!(volume.files[JOURNAL].2, first_journal);
         // The same after an upgrade whose new journal did not reach flash.
         let second = [&build.stock()[..], b"second"].concat();

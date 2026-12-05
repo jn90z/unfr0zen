@@ -300,13 +300,15 @@ fn references(elf: &Elf, words: &Words, target: u32) -> Vec<usize> {
             let literal = if w & (1 << 23) != 0 { pc.wrapping_add(w & 0xfff) } else { pc.wrapping_sub(w & 0xfff) };
             let Ok(value) = elf.read(literal) else { continue };
             let register = (w >> 12) & 0xf;
-            if value == target {
-                found.push(i);
-            } else if let Some(j) = window(40).find(|&j| {
-                let (at, x) = words.at(j);
-                x & 0xffff_0ff0 == 0xe08f_0000 && x & 0xf == register && value.wrapping_add(at + 8) == target
+            // A value later added to pc is an offset, whatever address it
+            // happens to equal.
+            match window(40).find(|&j| {
+                let x = words.at(j).1;
+                x & 0xffff_0ff0 == 0xe08f_0000 && x & 0xf == register
             }) {
-                found.push(j);
+                Some(j) if value.wrapping_add(words.at(j).0 + 8) == target => found.push(j),
+                None if value == target => found.push(i),
+                _ => {}
             }
         } else if w & 0xfff0_0000 == 0xe300_0000 {
             let register = (w >> 12) & 0xf;
@@ -321,6 +323,13 @@ fn references(elf: &Elf, words: &Words, target: u32) -> Vec<usize> {
         }
     }
     found
+}
+
+/// The addresses of the instructions that complete `target`'s address in a
+/// register (see [`references`]).
+pub(super) fn referencing_instructions(elf: &Elf, target: u32) -> Vec<u32> {
+    let words = Words::new(elf);
+    references(elf, &words, target).into_iter().map(|i| words.at(i).0).collect()
 }
 
 pub(super) fn referencing_functions(elf: &Elf, arm: &Arm, address: u32) -> BTreeSet<u32> {
@@ -398,6 +407,114 @@ fn sleep_timeout(elf: &Elf) -> Option<(u32, u32)> {
         [(default, active)] if default != active => Some((default, active)),
         _ => None,
     }
+}
+
+/// The Heat Link's OpenTherm boiler supply setpoint, which the screen's
+/// worker reads and writes (opentherm_worker.h). The globals keep the heat
+/// link's heating (the heatlinkheat setting, 1 for OpenTherm) and the boiler
+/// supply setpoint (supplytemp, 16.16 fixed point) in fields of their own,
+/// each with a setter taking the new value. Returns the supply setpoint's
+/// setter, the heating's field and the setpoint's; None without both setters.
+fn opentherm(elf: &Elf, arm: &Arm, imports: &BTreeMap<String, u32>) -> Option<(u32, u32, u32)> {
+    let words = Words::new(elf);
+    let (_, heat) = settings_setter(elf, arm, &words, imports, b"heatlinkheat", "_ZN10nlSettings8SetValueEPKcS1_")?;
+    let (set, supply) = settings_setter(elf, arm, &words, imports, b"supplytemp", "_ZN10nlSettings8SetValueEPKci")?;
+    Some((set, heat, supply))
+}
+
+/// The globals' setter of the setting `key`, and its field: the function
+/// that loads the key into r1 for nlSettings's `set_value`, after comparing
+/// its argument with the field and storing it there.
+fn settings_setter(
+    elf: &Elf,
+    arm: &Arm,
+    words: &Words,
+    imports: &BTreeMap<String, u32>,
+    key: &[u8],
+    set_value: &str,
+) -> Option<(u32, u32)> {
+    let set_value = *imports.get(set_value)?;
+    let string = string_address(elf, &[b"\0", key, b"\0"].concat())? + 1;
+    let mut found = Vec::new();
+    for i in references(elf, words, string) {
+        let (at, w) = words.at(i);
+        let calls = (i + 1..(i + 4).min(words.len())).any(|j| {
+            let (site, x) = words.at(j);
+            branch_target(site, x, true) == Some(set_value)
+        });
+        if (w >> 12) & 0xf != 1 || !calls {
+            continue;
+        }
+        let Some(setter) = arm.enclosing(at) else { continue };
+        let Ok(code) = arm.code(setter, None) else { continue };
+        if let Some(field) = setter_field(&code) {
+            found.push((setter, field));
+        }
+    }
+    found.sort();
+    found.dedup();
+    match found[..] {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// The field of r0 a setter compares its argument (r1) with and then stores
+/// it in, before its first call: `ldr rX, [rB, #d]`, `cmp rX, r1` and a
+/// store of r1, or a copy of it, at `[rB, #d]`, with rB r0 or r0 plus a
+/// constant. Read in order, through the return taken when they are equal.
+fn setter_field(code: &[Ins]) -> Option<u32> {
+    let mut bases = BTreeMap::from([("r0".to_owned(), 0u32)]);
+    let mut argument = BTreeSet::from(["r1".to_owned()]);
+    let mut loaded = BTreeMap::new();
+    let mut compared = None;
+    for ins in code.iter().take_while(|i| i.name != "bl") {
+        let op = &ins.ops;
+        let field = |mem: &Op| match mem.mem() {
+            Some((base, disp, false)) => bases.get(base)?.checked_add_signed(disp),
+            _ => None,
+        };
+        match ins.name.as_str() {
+            "str" if op.len() == 2 && op[0].reg().is_some_and(|r| argument.contains(r)) => {
+                if compared.is_some() && field(&op[1]) == compared {
+                    return compared;
+                }
+            }
+            "cmp" if op.len() == 2 && op[1].reg() == Some("r1") => {
+                compared = op[0].reg().and_then(|r| loaded.get(r)).copied();
+            }
+            _ => {}
+        }
+        let defined = match ins.name.as_str() {
+            "add" if op.len() == 3 && op[1].reg() == Some("r0") => op[2].imm().map(|k| (true, k)),
+            "ldr" if op.len() == 2 => field(&op[1]).map(|f| (false, f)),
+            _ => None,
+        };
+        let copied = ins.name == "mov" && op.len() == 2 && op[1].reg().is_some_and(|r| argument.contains(r));
+        // An early return: the code after it runs from the branch before it.
+        if ins.writes.iter().any(|r| r == "pc") {
+            continue;
+        }
+        for register in &ins.writes {
+            bases.remove(register);
+            argument.remove(register);
+            loaded.remove(register);
+        }
+        let Some(target) = op.first().and_then(Op::reg).map(str::to_owned) else { continue };
+        match defined {
+            Some((true, k)) => {
+                bases.insert(target, k);
+            }
+            Some((false, f)) => {
+                loaded.insert(target, f);
+            }
+            None if copied => {
+                argument.insert(target);
+            }
+            None => {}
+        }
+    }
+    None
 }
 
 /// The display's brightness manager, as the Brightness screen drives it:
@@ -524,7 +641,7 @@ fn high_level(words: &Words, start: usize, mode: u32) -> Option<u32> {
     None
 }
 
-fn legal_layer_factory(elf: &Elf) -> Result<u32> {
+pub(super) fn legal_layer_factory(elf: &Elf) -> Result<u32> {
     let mut layers = Vec::new();
     for s in &elf.sections {
         if s.kind == 1 && s.flags & 7 == 3 {
@@ -970,6 +1087,19 @@ fn survey_with(data: &[u8], find_brightness: fn(&Elf) -> Option<Brightness>) -> 
         ("BRIGHTNESS_GLOBALS_OFFSET", bright.as_ref().map_or(0, |b| b.globals)),
         ("BRIGHTNESS_MODE_OFFSET", bright.as_ref().map_or(0, |b| b.mode)),
         ("BRIGHTNESS_HIGH_OFFSET", bright.as_ref().map_or(0, |b| b.high)),
+    ] {
+        layout.insert(key.into(), value);
+    }
+    // Without the OpenTherm setters the worker never starts (OT_SUPPLY 0)
+    // and the builder binds its setter to 0.
+    let ot = opentherm(&elf, &arm, &imports);
+    if let Some((set, _, _)) = ot {
+        api.insert("native_ot_supply_set".into(), set);
+    }
+    for (key, value) in [
+        ("OT_SUPPLY", u32::from(ot.is_some())),
+        ("OT_HEAT_OFFSET", ot.map_or(0, |o| o.1)),
+        ("OT_SUPPLY_OFFSET", ot.map_or(0, |o| o.2)),
     ] {
         layout.insert(key.into(), value);
     }
@@ -1633,9 +1763,41 @@ mod tests {
         std::fs::read(dir.join(name)).ok()
     }
 
+    /// An ELF whose only section is ARM code at 0x1000.
+    fn code(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+    fn code_elf(data: &[u8]) -> Elf<'_> {
+        let text = super::super::elf::Section {
+            name: ".text".into(),
+            kind: 1,
+            flags: 6,
+            address: 0x1000,
+            offset: 0,
+            size: data.len(),
+            link: 0,
+            info: 0,
+            align: 4,
+        };
+        Elf { data, sections: vec![text] }
+    }
+
+    #[test]
+    fn a_pc_relative_offset_equal_to_an_address_does_not_reference_it() {
+        // ldr r0, [pc, #8]; add r0, pc, r0; add r0, r0, #84; b; .word 0x2000
+        let data = code(&[0xe59f_0008, 0xe08f_0000, 0xe280_0054, 0xeaff_fffe, 0x2000]);
+        assert!(referencing_instructions(&code_elf(&data), 0x2000).is_empty());
+        // The same load is an absolute address without the add.
+        let data = code(&[0xe59f_0008, 0xe280_0054, 0xe1a0_0000, 0xeaff_fffe, 0x2000]);
+        assert_eq!(referencing_instructions(&code_elf(&data), 0x2000), [0x1000]);
+        // And references the address it reaches with it: 0x2000 - (0x1004 + 8).
+        let data = code(&[0xe59f_0008, 0xe08f_0000, 0xe280_0054, 0xeaff_fffe, 0x2000 - 0x100c]);
+        assert_eq!(referencing_instructions(&code_elf(&data), 0x2000), [0x1004]);
+    }
+
     #[test]
     fn a_build_without_the_brightness_managers_shape_is_still_set_up() {
-        let Some(data) = sample("nlclient-gen3-2019") else {
+        let Some(data) = sample("nlclient-gen3-5.9.4-5") else {
             eprintln!("No private nlclient sample");
             return;
         };
@@ -1661,5 +1823,43 @@ mod tests {
         assert_ne!(found.set, found.apply);
         let accessor = Arm::new(&elf).unwrap().body(found.accessor).unwrap();
         assert!(accessor.iter().any(|i| i.word == 0xe5900000 | found.globals));
+    }
+
+    /// The heating and supply setpoint fields found across builds, which
+    /// move with each; the gen 2 sets neither through such a setter.
+    #[test]
+    fn discovers_the_opentherm_fields_of_each_build() {
+        for (name, fields) in [
+            ("nlclient-gen3-5.9.4-5", Some((0x1594, 0x15a8))),
+            ("nlclient-gen3-6.0-6", Some((0x159c, 0x15b0))),
+            ("nlclient-gen3-6.3-5", Some((0x1650, 0x1664))),
+            ("nlclient-gen3-6.4-8", Some((0x1640, 0x1654))),
+            ("nlclient-gen3-6.5-14", Some((0x1778, 0x178c))),
+            ("nlclient-genE-6.1-9", Some((0x15cc, 0x15e0))),
+            ("nlclient-genE-6.5-14", Some((0x1778, 0x178c))),
+            ("nlclient-gen2-5.9.4-5", None),
+        ] {
+            let Some(data) = sample(name) else {
+                eprintln!("No private sample {name}");
+                continue;
+            };
+            let (found, _) = survey(&data).unwrap();
+            let layout = |key: &str| found.layout[key];
+            match fields {
+                Some((heat, supply)) => {
+                    assert_eq!(
+                        (layout("OT_SUPPLY"), layout("OT_HEAT_OFFSET"), layout("OT_SUPPLY_OFFSET")),
+                        (1, heat, supply),
+                        "{name}"
+                    );
+                    let set = found.native_api["native_ot_supply_set"];
+                    assert!(Elf::parse(&data).unwrap().text(set), "{name}");
+                }
+                None => {
+                    assert_eq!(layout("OT_SUPPLY"), 0, "{name}");
+                    assert!(!found.native_api.contains_key("native_ot_supply_set"), "{name}");
+                }
+            }
+        }
     }
 }
